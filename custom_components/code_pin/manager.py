@@ -90,7 +90,7 @@ from .pin import (
     verb,
 )
 
-from .clavier import SPECIAUX, id_unifi_valide, lire_liens
+from .clavier import SPECIAUX, email_valide, id_unifi_valide, lire_liens, nom_famille, regler_paire
 from .unifi_access import DROITS_PROVIDER, Clavier, UnifiErreur
 
 _LOGGER = logging.getLogger(__name__)
@@ -966,6 +966,55 @@ class CodePin:
         self._log(None, "clavier", self.identify(user), "ok", f"{p['nom']} relié(e) au compte UniFi {nom_compte}")
         self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, CONF_UA_COMPTES: liens})
         return {"personne": cle, "compte": nom_compte}
+
+    async def creer_compte(self, user: User | None, cle: str, email: str, nom: str = "") -> dict[str, Any]:
+        """« Créer son compte UniFi » (tableau Admin, administrateurs) : l'adresse (et le nom de famille) sont
+        enregistrés dans les réglages du module, puis le compte est créé au tour suivant comme « Créer un compte ».
+        L'adresse n'est jamais journalisée ni renvoyée. Les comptes UniFi sont seulement lus pour vérifier qu'aucun
+        n'a déjà cette adresse."""
+        if user is None or not user.is_admin:
+            raise CodeError("droits", "Réservé aux administrateurs.")
+        if self.clavier is None:
+            raise CodeError("clavier_absent", "Aucun clavier UniFi Access réglé sur ce Home Assistant.")
+        p = self.person(cle)
+        if p is None:
+            raise CodeError("personne", "Personne inconnue.")
+        email = str(email or "").strip()
+        if not email_valide(email):
+            raise CodeError("email", "Adresse e-mail invalide : vérifier sa forme (ex. prenom@exemple.fr).")
+        famille = nom_famille(nom)
+        if famille is None:
+            raise CodeError("nom", "Nom de famille invalide : lettres, espaces, apostrophes et traits d'union, "
+                                   "40 caractères au plus.")
+        e = self.clavier.etat.get(cle) or {}
+        if e.get("uid") and self.clavier.info(cle)["etat"] == "actif":
+            raise CodeError("deja", f"{p['nom']} a déjà un compte UniFi qui marche.")
+        cles = {cle, str(p.get("entity_id") or "").split(".", 1)[-1]} - {""}
+        autres = [k for k, v in self.clavier.emails.items() if v.lower() == email.lower() and k not in cles]
+        if autres:
+            raise CodeError("email_pris", "Cette adresse est déjà réglée pour une autre personne.")
+        try:
+            comptes = await self.clavier.client.liste("/users")
+        except UnifiErreur as err:
+            raise CodeError("injoignable", "Console UniFi Access injoignable : réessayer plus tard."
+                            if not err.joignable else f"Comptes UniFi non lus ({err.code}).") from err
+        meme = next((u for u in comptes if str(u.get("user_email") or "").strip().lower() == email.lower()
+                     and str(u.get("status") or "").upper() != "DEACTIVATED"), None)
+        if meme is not None:
+            from .clavier import nom_affiche
+            raise CodeError("email_pris", f"Cette adresse est déjà celle du compte UniFi « {nom_affiche(meme)} » : "
+                                          "le relier plutôt que d'en créer un autre.")
+        o = dict(self.entry.options)
+        o[CONF_UA_EMAILS] = regler_paire(o.get(CONF_UA_EMAILS), cles, cle, email)
+        if famille:
+            o[CONF_UA_ALIAS] = regler_paire(o.get(CONF_UA_ALIAS), cles, cle, f"{p['nom']} {famille}")
+        liens = lire_liens(o.get(CONF_UA_COMPTES))
+        liens[cle] = LIEN_CREER
+        o[CONF_UA_COMPTES] = liens
+        self._log(None, "clavier", self.identify(user), "ok",
+                  f"création du compte UniFi de {p['nom']} demandée (adresse réglée)")
+        self.hass.config_entries.async_update_entry(self.entry, options=o)
+        return {"personne": cle}
 
     # ───────── claviers des autres sites ─────────
     def pairs_a_poser(self, key: str) -> list[str]:

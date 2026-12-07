@@ -492,3 +492,77 @@ async def test_options_creer_sans_adresse(hass, hass_admin_user, console):
     assert r["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     assert entry.options["unifi_comptes"] == {"val": LIEN_CREER}
+
+
+async def test_creer_compte_depuis_la_carte_avec_adresse(hass, hass_admin_user, hass_read_only_access_token,
+                                                        hass_ws_client, console):
+    """1.5.1 : adresse (et nom de famille) saisies sur la carte Admin, commande WebSocket (pas d'action : l'adresse
+    ne passe dans aucun événement enregistré)."""
+    entry, _ = await _setup(hass, hass_admin_user, {"unifi_emails": "julie=j2@exemple.invalid"})
+    m = await _val(hass, entry)
+    _alertes(m)
+    await m.clavier.reconcilier()
+    evenements: list = []
+    hass.bus.async_listen("*", lambda e: evenements.append(e))
+    ecr = len(console.ecritures)
+    ws = await hass_ws_client(hass)
+    n = 0
+
+    async def cmd(**kw):
+        nonlocal n
+        n += 1
+        await ws.send_json({"id": n, "type": "code_pin/creer_compte", **kw})
+        return await ws.receive_json()
+
+    for email, nom, motif in (("pas-une-adresse", "", "email"), ("val@exemple", "", "email"),
+                              ("val @exemple.invalid", "", "email"), ("val@exemple.invalid", "D<script>", "nom"),
+                              ("j2@exemple.invalid", "", "email_pris"), ("r@exemple.invalid", "", "email_pris")):
+        r = await cmd(personne="val", email=email, nom=nom)
+        assert r["success"] and r["result"]["ok"] is False and r["result"]["erreur"] == motif, (email, r)
+    r = await cmd(personne="val", email="r@exemple.invalid")
+    assert "Richard Carlier" in r["result"]["message"] and "@" not in r["result"]["message"]
+    r = await cmd(personne="inconnu", email="val@exemple.invalid")
+    assert r["result"]["erreur"] == "personne"
+    assert "unifi_comptes" not in entry.options and "val=" not in entry.options.get("unifi_emails", "")
+    assert len(console.ecritures) == ecr                                     # refus : rien écrit sur la console
+    # pas administrateur : refus
+    ws2 = await hass_ws_client(hass, hass_read_only_access_token)
+    await ws2.send_json({"id": 1, "type": "code_pin/creer_compte", "personne": "val", "email": "val@exemple.invalid"})
+    r2 = await ws2.receive_json()
+    assert not r2["success"] and r2["error"]["code"] == "unauthorized"
+    # la bonne adresse
+    r = await cmd(personne="val", email=" val@exemple.invalid ", nom="Dupont-Martin")
+    assert r["result"] == {"ok": True, "personne": "val"}
+    await hass.async_block_till_done()
+    o = entry.options
+    assert o["unifi_cle"] == "cle-de-test"                                   # clé laissée telle quelle
+    assert o["unifi_comptes"] == {"val": LIEN_CREER}
+    assert o["unifi_emails"].splitlines() == ["julie=j2@exemple.invalid", "val=val@exemple.invalid"]
+    assert "val=Val Dupont-Martin" in o["unifi_alias"] and "richard=Richard Carlier" in o["unifi_alias"]
+    m = entry.runtime_data
+    _alertes(m)
+    await m.clavier.reconcilier()
+    await hass.async_block_till_done()
+    [c] = console.crees
+    assert (c["first_name"], c["last_name"], c["employee_number"]) == ("Val", "Dupont-Martin", "ha-val")
+    assert c["user_email"] == "val@exemple.invalid" and len(console.invitations) == 1
+    # l'adresse n'apparaît dans aucun événement, attribut ni journal
+    assert not any("val@exemple" in json.dumps(e.data, default=str) for e in evenements)
+    assert "val@exemple" not in json.dumps(dict(_capteur(hass).attributes), ensure_ascii=False, default=str)
+    assert "val@exemple" not in json.dumps(m.journal, ensure_ascii=False)
+    assert any("adresse réglée" in j["detail"] for j in m.journal)
+    [x] = [x for x in _capteur(hass).attributes["a_relier"] if x["cle"] == "val"]
+    assert x["creation"] and x["compte_cree"] and x["adresse_reglee"]
+    # adresse déjà réglée pour une autre personne
+    r = await cmd(personne="richard", email="VAL@exemple.invalid")
+    assert r["result"]["erreur"] in ("email_pris", "deja")
+
+
+async def test_regler_paire_et_nom_famille():
+    from custom_components.code_pin.clavier import nom_famille, regler_paire
+    t = "julie=a@b.fr\nperson.val=old@b.fr, richard=c@d.fr"
+    assert regler_paire(t, {"val"}, "val", "n@b.fr").splitlines() == ["julie=a@b.fr", "richard=c@d.fr", "val=n@b.fr"]
+    assert regler_paire("", {"val"}, "val", "x@y.fr") == "val=x@y.fr"
+    assert nom_famille("  Dupont ") == "Dupont" and nom_famille("") == "" and nom_famille("Le Gall-d’Arc") == "Le Gall-d’Arc"
+    for mauvais in ("D<script>", "a=b", "Dupont,x", "12", "x" * 41, "Du\npont;"):
+        assert nom_famille(mauvais) is None, mauvais

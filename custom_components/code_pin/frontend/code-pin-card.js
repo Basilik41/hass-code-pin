@@ -7,7 +7,7 @@
  * Carte « custom:code-pin-comptes-card » (administrateurs) : personnes sans compte UniFi qui marche, comptes
  * candidats et bouton « Relier » (avec confirmation) → action code_pin.relier_compte, seulement au clic.
  */
-const VERSION = "1.5.0";
+const VERSION = "1.5.1";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const IDLE_MS = 30000;
 
@@ -650,6 +650,7 @@ class CodePinComptesCard extends HTMLElement {
     this._confirm = null;
     this._msg = null;
     this._enCours = false;
+    this._saisie = this._saisie || {};   // adresse et nom tapés, par personne : jamais remis à zéro par un redessin
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
     this._render();
   }
@@ -662,7 +663,17 @@ class CodePinComptesCard extends HTMLElement {
     this._hass = h;
     const st = this._capteur();
     const sig = JSON.stringify([st && st.attributes.a_relier, st && st.attributes.console, h.user && h.user.is_admin]);
-    if (sig !== this._sig) { this._sig = sig; this._render(); }
+    if (sig !== this._sig) {
+      this._sig = sig;
+      // une case en cours de saisie n'est jamais redessinée sous les doigts : le redessin attend qu'on la quitte
+      if (this._saisieActive()) this._attente = true;
+      else this._render();
+    }
+  }
+
+  _saisieActive() {
+    const a = this.shadowRoot && this.shadowRoot.activeElement;
+    return !!(a && a.tagName === "INPUT");
   }
 
   _capteur() {
@@ -692,6 +703,40 @@ class CodePinComptesCard extends HTMLElement {
     }));
     R.querySelector('[data-k="non"]')?.addEventListener("click", () => { this._confirm = null; this._render(); });
     R.querySelector('[data-k="oui"]')?.addEventListener("click", () => this._relier());
+    R.querySelectorAll("input[data-champ]").forEach((i) => {
+      i.addEventListener("input", () => {
+        const s = (this._saisie[i.dataset.personne] = this._saisie[i.dataset.personne] || { email: "", nom: "" });
+        s[i.dataset.champ] = i.value;
+        const b = [...R.querySelectorAll("button[data-creer]")].find((x) => x.dataset.creer === i.dataset.personne);
+        if (b) b.disabled = this._enCours || !emailValide(s.email);
+        const aide = [...R.querySelectorAll("[data-aide]")].find((x) => x.dataset.aide === i.dataset.personne);
+        if (aide) aide.hidden = !s.email || emailValide(s.email) || i.dataset.champ !== "email";
+      });
+      i.addEventListener("blur", () => { setTimeout(() => { if (this._attente && !this._saisieActive()) { this._attente = false; this._render(); } }, 0); });
+    });
+    R.querySelectorAll("button[data-creer]").forEach((b) => b.addEventListener("click", () => {
+      const s = this._saisie[b.dataset.creer] || {};
+      if (this._enCours || !emailValide(s.email)) return;
+      this._confirm = { personne: b.dataset.creer, compte: "__email__", nomP: b.dataset.nomp, email: s.email.trim(), nom: (s.nom || "").trim() };
+      this._msg = null; this._render();
+    }));
+  }
+
+  _formCreer(p) {
+    const s = this._saisie[p.cle] || { email: "", nom: "" };
+    const id = `cp-${String(p.cle).replace(/[^a-z0-9_]/gi, "")}`;
+    const seulPrenom = !String(p.nom || "").trim().includes(" ");
+    const enConf = this._confirm && this._confirm.personne === p.cle && this._confirm.compte === "__email__";
+    const prenom = String(p.nom || "").split(" ")[0];
+    return `<div class="form">
+      <label for="${id}-e">Adresse e-mail de ${esc(prenom)}</label>
+      <input id="${id}-e" type="email" inputmode="email" autocomplete="off" spellcheck="false" maxlength="254"
+        data-champ="email" data-personne="${esc(p.cle)}" value="${esc(s.email)}" ${this._enCours || enConf ? "disabled" : ""}>
+      <small class="aide err" data-aide="${esc(p.cle)}" ${!s.email || emailValide(s.email) ? "hidden" : ""}>Adresse incomplète ou mal écrite.</small>
+      ${seulPrenom ? `<label for="${id}-n">Nom de famille <small>(facultatif ; sinon UniFi affiche « ${esc(prenom)} · »)</small></label>
+      <input id="${id}-n" type="text" autocomplete="off" maxlength="40" data-champ="nom" data-personne="${esc(p.cle)}" value="${esc(s.nom)}" ${this._enCours || enConf ? "disabled" : ""}>` : ""}
+      ${enConf ? "" : `<button class="b p" data-creer="${esc(p.cle)}" data-nomp="${esc(p.nom)}" ${this._enCours || !emailValide(s.email) ? "disabled" : ""}>Créer son compte UniFi</button>`}
+      </div>${enConf ? this._confirmHtml() : ""}`;
   }
 
   _listeHtml(st) {
@@ -721,24 +766,26 @@ class CodePinComptesCard extends HTMLElement {
       const creer = c && c.personne === p.cle && c.compte === "__creer__";
       const btnCreer = creer ? "" : p.adresse_reglee
         ? `<button class="b" ${this._enCours ? "disabled" : ""} data-relier="__creer__" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="">Créer son compte</button>`
-        : `<small class="note">Pour créer son compte : indiquez d'abord l'adresse de ${esc(p.nom)} dans les réglages (« Adresses e-mail pour UniFi »).</small>`;
+        : this._formCreer(p);
       return `<div class="pers"><div class="nom">${esc(p.nom)} <small>${esc(p.message || "")}</small></div>
-        ${cands || `<p class="note">Aucun compte UniFi ne lui ressemble : créer son compte (bouton ci-dessous), ou en choisir un dans Paramètres › Codes d'accès › Configurer.</p>`}
+        ${cands || `<p class="note">Aucun compte UniFi ne lui ressemble : créer son compte ci-dessous, ou en choisir un dans Paramètres › Codes d'accès › Configurer.</p>`}
         <div class="cand">${aucun ? "" : `<button class="b" ${this._enCours ? "disabled" : ""} data-relier="__aucun__" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="">Pas de clavier pour ${esc(p.nom)}</button>`}</div>
         ${aucun ? this._confirmHtml() : ""}
-        <div class="cand">${btnCreer}</div>${creer ? this._confirmHtml() : ""}</div>`;
+        ${p.adresse_reglee ? `<div class="cand">${btnCreer}</div>` : btnCreer}${creer ? this._confirmHtml() : ""}</div>`;
     }).join("");
   }
 
   _confirmHtml() {
     const c = this._confirm;
-    const q = c.compte === "__aucun__"
+    const q = c.compte === "__email__"
+      ? `Créer le compte UniFi de ${c.nomP}${c.nom ? ` ${c.nom}` : ""} avec ${c.email} ? Une invitation lui sera envoyée.`
+      : c.compte === "__aucun__"
       ? `Ne pas relier ${c.nomP} à UniFi : son code ne servira pas au clavier.`
       : c.compte === "__creer__"
       ? `Créer le compte UniFi de ${c.nomP} ? UniFi lui envoie une invitation par e-mail ; ensuite ${c.nomP} tape son code une fois sur un écran d'ici.`
       : `Relier ${c.nomP} au compte UniFi « ${c.nomC} » ? ${c.nomP} devra retaper son code une fois sur un écran (rien ne s'ouvre).`;
     return `<div class="conf"><div>${esc(q)}</div><div class="btns">
-      <button class="b p" data-k="oui" ${this._enCours ? "disabled" : ""}>${this._enCours ? "…" : c.compte === "__creer__" ? "Oui, créer" : "Oui, relier"}</button>
+      <button class="b p" data-k="oui" ${this._enCours ? "disabled" : ""}>${this._enCours ? "…" : ["__creer__", "__email__"].includes(c.compte) ? "Oui, créer" : "Oui, relier"}</button>
       <button class="b" data-k="non" ${this._enCours ? "disabled" : ""}>Annuler</button></div></div>`;
   }
 
@@ -746,6 +793,19 @@ class CodePinComptesCard extends HTMLElement {
     const c = this._confirm;
     if (!c || this._enCours) return;
     this._enCours = true; this._render();
+    if (c.compte === "__email__") {
+      let r;
+      try { r = await this._hass.callWS({ type: "code_pin/creer_compte", personne: c.personne, email: c.email, nom: c.nom }); }
+      catch (e) { r = { ok: false, message: (e && e.message) || "Échec de connexion : rien n'a été changé." }; }
+      if (r && r.ok) {
+        delete this._saisie[c.personne];
+        this._msg = { ok: true, texte: `C'est demandé : le compte UniFi de ${c.nomP} est créé dans la minute, puis l'invitation part.` };
+      } else {
+        this._msg = { ok: false, texte: (r && r.message) || "Échec : rien n'a été changé." };  // la saisie reste affichée
+      }
+      this._enCours = false; this._confirm = null; this._render();
+      return;
+    }
     try {
       await this._hass.callService("code_pin", "relier_compte", { personne: c.personne, compte: c.compte });
       this._msg = { ok: true, texte: c.compte === "__aucun__" ? `C'est noté : pas de clavier pour ${c.nomP}.`
@@ -778,7 +838,16 @@ ha-card { padding: 12px 16px; }
 .msg { border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; }
 .msg.ok { background: rgba(46,125,50,.12); }
 .msg.err { background: rgba(198,40,40,.12); }
+.form { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; }
+.form label { font-size: .9em; }
+.form input { font: inherit; padding: 8px; border-radius: 8px; border: 1px solid var(--divider-color, #bbb);
+  background: var(--card-background-color, #fff); color: var(--primary-text-color, #222); min-height: 36px; box-sizing: border-box; width: 100%; }
+.form .b { align-self: flex-start; margin-top: 4px; }
+.aide.err { color: var(--error-color, #c62828); }
 `;
+
+// même règle que le module : une seule « @ », pas d'espace, de guillemet, de chevron, de virgule ni de parenthèse
+const emailValide = (v) => { const a = String(v || "").trim(); return a.length <= 254 && /^[^@\s"'<>,;()]+@[^@\s"'<>,;()]+\.[A-Za-z]{2,}$/.test(a); };
 
 if (!customElements.get("code-pin-comptes-card")) {
   customElements.define("code-pin-comptes-card", CodePinComptesCard);

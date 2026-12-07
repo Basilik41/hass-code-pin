@@ -49,7 +49,7 @@ def _handler(admin: bool = False) -> Callable:
 @callback
 def async_register(hass: HomeAssistant) -> None:
     for cmd in (ws_info, ws_executer, ws_definir, ws_effacer, ws_debloquer, ws_journal, ws_synchroniser,
-                ws_clavier_activer, ws_clavier_etats):
+                ws_clavier_activer, ws_clavier_etats, ws_creer_compte):
         websocket_api.async_register_command(hass, cmd)
 
 
@@ -207,3 +207,16 @@ async def ws_clavier_etats(hass: HomeAssistant, conn: websocket_api.ActiveConnec
     if not (conn.user and conn.user.is_admin):
         rows = [r for r in rows if r.get("user_id") == conn.user.id]
     return {"configure": True, "personnes": rows, "derniere": m.clavier.derniere, "erreur": m.clavier.erreur}
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/creer_compte",
+    vol.Required("personne"): vol.All(cv.string, vol.Length(min=1, max=64)),
+    vol.Required("email"): vol.All(cv.string, vol.Length(max=254)),
+    vol.Optional("nom", default=""): vol.All(cv.string, vol.Length(max=80)),
+})
+@websocket_api.async_response
+@_handler(admin=True)
+async def ws_creer_compte(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict, m: CodePin) -> dict:
+    """Commande et non action : l'adresse ne passe pas dans un événement « call_service » (enregistré)."""
+    return await m.creer_compte(conn.user, msg["personne"], msg["email"], msg.get("nom") or "")

@@ -81,8 +81,8 @@ async def run(width):
         check(f"{tag} aucune action à l'affichage", await page.evaluate("() => window.appels.length") == 0)
         n = await page.evaluate(f"() => {R}.querySelectorAll('button[data-relier]').length")
         check(f"{tag} « Relier » par compte, « Pas de clavier », « Créer son compte » si adresse", n == 5, n)
-        check(f"{tag} Julie sans adresse : indiquer l'adresse d'abord",
-              "indiquez d'abord l'adresse de Julie" in txt and not await page.evaluate(
+        check(f"{tag} Julie sans adresse : champ « Adresse e-mail de Julie » (1.5.1)",
+              "Adresse e-mail de Julie" in txt and not await page.evaluate(
                   f"() => !!{R}.querySelector('button[data-relier=\"__creer__\"][data-personne=\"julie\"]')"))
         check(f"{tag} Lou : compte créé, invitation envoyée", "invitation envoyée" in txt and "Lou" in txt, txt)
         check(f"{tag} Noé : adresse manquante dite", "indiquez son adresse e-mail" in txt)

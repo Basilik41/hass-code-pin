@@ -371,3 +371,31 @@ def email_pour(emails: dict[str, str], cle: str, entity_id: Any, nom: Any) -> st
         if k and emails.get(k):
             return emails[k]
     return None
+
+
+_NOM_FAMILLE = re.compile(r"[^\W\d_](?:[^\W\d_]|[ '’-])*", re.UNICODE)
+
+
+def nom_famille(v: Any) -> str | None:
+    """Nom de famille saisi : lettres, espaces, apostrophes et traits d'union, 1 à 40 caractères. '' = aucun ;
+    None = refusé."""
+    t = re.sub(r"\s+", " ", str(v or "")).strip()
+    if not t:
+        return ""
+    return t if len(t) <= 40 and _NOM_FAMILLE.fullmatch(t) else None
+
+
+def regler_paire(texte: Any, cles: set[str], cle: str, valeur: str) -> str:
+    """Option « une paire par ligne » : les lignes de la personne (par sa clé ou sa fiche) remplacées par
+    « cle=valeur », les autres gardées telles quelles."""
+    from .pin import slug
+
+    garde = []
+    for part in re.split(r"[\n,;]+", str(texte or "")):
+        if not part.strip():
+            continue
+        k = part.split("=", 1)[0].strip()
+        if "=" in part and slug(k.removeprefix("person.")) in cles:
+            continue
+        garde.append(part.strip())
+    return "\n".join([*garde, f"{cle}={valeur}"])
