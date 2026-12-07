@@ -6,19 +6,21 @@ import hashlib
 import logging
 from pathlib import Path
 
+import voluptuous as vol
 from homeassistant.components import frontend
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.components.lovelace.const import LOVELACE_DATA
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from . import websocket
-from .const import CARD_URL, DOMAIN, STORE_CODES, STORE_JOURNAL, STORE_VERSION
+from .const import CARD_URL, DOMAIN, SERVICE_RELIER, STORE_CODES, STORE_JOURNAL, STORE_VERSION
 from .http import ClavierView, ExecView, SyncView
-from .manager import CodePin
+from .manager import CodeError, CodePin
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor"]
@@ -34,6 +36,24 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.http.register_view(ExecView())
     hass.http.register_view(ClavierView())
     await hass.http.async_register_static_paths([StaticPathConfig(CARD_URL, str(CARD_PATH), True)])
+
+    async def _relier(call: ServiceCall) -> dict:
+        """« Relier » (tableau Admin) : une personne et un compte UniFi Access. Administrateurs seulement."""
+        user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
+        if user is None or not user.is_admin:
+            raise Unauthorized(context=call.context)
+        m = websocket._mgr(hass)  # noqa: SLF001
+        if m is None:
+            raise ServiceValidationError("Module Codes d'accès non configuré.")
+        try:
+            return await m.relier_compte(user, call.data["personne"], call.data["compte"])
+        except CodeError as err:
+            raise ServiceValidationError(err.message) from err
+
+    hass.services.async_register(DOMAIN, SERVICE_RELIER, _relier, schema=vol.Schema({
+        vol.Required("personne"): vol.All(cv.string, vol.Length(min=1, max=64)),
+        vol.Required("compte"): vol.All(cv.string, vol.Length(min=1, max=64)),
+    }), supports_response=SupportsResponse.OPTIONAL)
     return True
 
 

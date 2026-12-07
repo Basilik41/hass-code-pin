@@ -4,8 +4,10 @@
  * Clavier UniFi Access (si réglé) : « Mon code » montre l'état du code au clavier du portail, et une fenêtre
  * s'ouvre d'elle-même sur le téléphone ou le PC de la personne quand son code doit être retapé (ou changé) pour le
  * clavier. Jamais sur une tablette murale. « Plus tard » : elle revient le lendemain.
+ * Carte « custom:code-pin-comptes-card » (administrateurs) : personnes sans compte UniFi qui marche, comptes
+ * candidats et bouton « Relier » (avec confirmation) → action code_pin.relier_compte, seulement au clic.
  */
-const VERSION = "1.3.1";
+const VERSION = "1.5.0";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const IDLE_MS = 30000;
 
@@ -436,7 +438,7 @@ class CodePinCard extends HTMLElement {
     if (what === "synchro") { this._sync(); return; }
     if (what === "clavier") {
       this._modal().open({ kind: "clavier", title: titreClavier(m.clavier), step: "code", personne: m.cle,
-        intro: RAPPEL_TEXTES.retaper });
+        intro: RAPPEL_TEXTES.retaper(m.clavier) });
       return;
     }
     if (what === "mon_code") {
@@ -637,4 +639,150 @@ if (!window.__codePinRappel) {
   window.__codePinRappel = codePinRappel;
   setTimeout(() => codePinRappel.verifier(true), 4000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) codePinRappel.verifier(); });
+}
+
+// ───────── comptes UniFi à relier (tableau Admin) ─────────
+// Lit l'attribut « a_relier » du capteur de diagnostic du clavier. Aucune action à l'affichage : l'action
+// code_pin.relier_compte n'est appelée qu'après un clic sur « Relier » puis sur « Oui, relier ».
+class CodePinComptesCard extends HTMLElement {
+  setConfig(config) {
+    this.config = { title: "Comptes UniFi à relier", ...config };
+    this._confirm = null;
+    this._msg = null;
+    this._enCours = false;
+    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    this._render();
+  }
+
+  getCardSize() { return 3; }
+
+  static getStubConfig() { return {}; }
+
+  set hass(h) {
+    this._hass = h;
+    const st = this._capteur();
+    const sig = JSON.stringify([st && st.attributes.a_relier, st && st.attributes.console, h.user && h.user.is_admin]);
+    if (sig !== this._sig) { this._sig = sig; this._render(); }
+  }
+
+  _capteur() {
+    const h = this._hass;
+    if (!h) return null;
+    if (this.config && this.config.entity) return h.states[this.config.entity] || null;
+    return Object.values(h.states).find((s) => s.entity_id.startsWith("sensor.")
+      && s.attributes && Array.isArray(s.attributes.a_relier) && "objets_ha" in s.attributes) || null;
+  }
+
+  _render() {
+    const R = this.shadowRoot;
+    if (!R || !this.config) return;
+    const h = this._hass;
+    const st = this._capteur();
+    let corps;
+    if (!h) corps = "";
+    else if (!(h.user && h.user.is_admin)) corps = `<p class="note">Réservé aux administrateurs.</p>`;
+    else if (!st) corps = `<p class="note">Clavier UniFi Access non réglé (ou module Codes d'accès 1.5.0 pas encore installé).</p>`;
+    else corps = this._listeHtml(st);
+    R.innerHTML = `<style>${CSS_COMPTES}</style><ha-card>
+      <div class="titre">${esc(this.config.title)}</div>${this._msg ? `<div class="msg ${this._msg.ok ? "ok" : "err"}">${esc(this._msg.texte)}</div>` : ""}
+      <div class="corps">${corps}</div></ha-card>`;
+    R.querySelectorAll("[data-relier]").forEach((b) => b.addEventListener("click", () => {
+      this._confirm = { personne: b.dataset.personne, compte: b.dataset.relier, nomP: b.dataset.nomp, nomC: b.dataset.nomc };
+      this._msg = null; this._render();
+    }));
+    R.querySelector('[data-k="non"]')?.addEventListener("click", () => { this._confirm = null; this._render(); });
+    R.querySelector('[data-k="oui"]')?.addEventListener("click", () => this._relier());
+  }
+
+  _listeHtml(st) {
+    const a = st.attributes;
+    if (a.console && a.console !== "joignable") return `<p class="note">Console UniFi Access : ${esc(a.console)}.</p>`;
+    if (!a.comptes_lus) return `<p class="note">Comptes UniFi pas encore lus : revenir dans quelques minutes.</p>`;
+    const liste = a.a_relier || [];
+    if (!liste.length) return `<p class="note ok">✓ Chaque personne qui a un code a un compte UniFi qui marche.</p>`;
+    const c = this._confirm;
+    return liste.map((p) => {
+      if (p.creation) {
+        const suite = p.compte_cree ? `Compte UniFi créé, invitation envoyée : ${p.nom} accepte l'invitation reçue par e-mail, puis tape son code une fois sur un écran d'ici.`
+          : !p.adresse_reglee ? `Indiquez l'adresse e-mail de ${p.nom} dans Paramètres › Codes d'accès › Configurer (« Adresses e-mail pour UniFi ») : sans adresse, aucun compte n'est créé.`
+          : `Création du compte UniFi en cours.`;
+        return `<div class="pers"><div class="nom">${esc(p.nom)} <small>${p.compte_cree ? "Compte UniFi créé par Home Assistant" : "Compte UniFi à créer"}</small></div>
+          <p class="note">${esc(p.message && (p.etat === "refuse" || !p.compte_cree) ? p.message : suite)}</p></div>`;
+      }
+      const cands = (p.candidats || []).map((x) => {
+        const indic = [`adresse : ${x.adresse ? "oui" : "non"}`, `code : ${x.code === null || x.code === undefined ? "?" : x.code ? "oui" : "non"}`,
+          x.statut, x.cree_par_ha ? "créé par Home Assistant" : "", x.actuel ? "compte actuel" : ""].filter(Boolean).join(" · ");
+        const choisi = c && c.personne === p.cle && c.compte === x.id;
+        return `<div class="cand"><div><b>${esc(x.nom)}</b><br><small>${esc(indic)}</small></div>
+          ${choisi ? "" : `<button class="b p" ${this._enCours ? "disabled" : ""} data-relier="${esc(x.id)}" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="${esc(x.nom)}">Relier</button>`}</div>
+          ${choisi ? this._confirmHtml() : ""}`;
+      }).join("");
+      const aucun = c && c.personne === p.cle && c.compte === "__aucun__";
+      const creer = c && c.personne === p.cle && c.compte === "__creer__";
+      const btnCreer = creer ? "" : p.adresse_reglee
+        ? `<button class="b" ${this._enCours ? "disabled" : ""} data-relier="__creer__" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="">Créer son compte</button>`
+        : `<small class="note">Pour créer son compte : indiquez d'abord l'adresse de ${esc(p.nom)} dans les réglages (« Adresses e-mail pour UniFi »).</small>`;
+      return `<div class="pers"><div class="nom">${esc(p.nom)} <small>${esc(p.message || "")}</small></div>
+        ${cands || `<p class="note">Aucun compte UniFi ne lui ressemble : créer son compte (bouton ci-dessous), ou en choisir un dans Paramètres › Codes d'accès › Configurer.</p>`}
+        <div class="cand">${aucun ? "" : `<button class="b" ${this._enCours ? "disabled" : ""} data-relier="__aucun__" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="">Pas de clavier pour ${esc(p.nom)}</button>`}</div>
+        ${aucun ? this._confirmHtml() : ""}
+        <div class="cand">${btnCreer}</div>${creer ? this._confirmHtml() : ""}</div>`;
+    }).join("");
+  }
+
+  _confirmHtml() {
+    const c = this._confirm;
+    const q = c.compte === "__aucun__"
+      ? `Ne pas relier ${c.nomP} à UniFi : son code ne servira pas au clavier.`
+      : c.compte === "__creer__"
+      ? `Créer le compte UniFi de ${c.nomP} ? UniFi lui envoie une invitation par e-mail ; ensuite ${c.nomP} tape son code une fois sur un écran d'ici.`
+      : `Relier ${c.nomP} au compte UniFi « ${c.nomC} » ? ${c.nomP} devra retaper son code une fois sur un écran (rien ne s'ouvre).`;
+    return `<div class="conf"><div>${esc(q)}</div><div class="btns">
+      <button class="b p" data-k="oui" ${this._enCours ? "disabled" : ""}>${this._enCours ? "…" : c.compte === "__creer__" ? "Oui, créer" : "Oui, relier"}</button>
+      <button class="b" data-k="non" ${this._enCours ? "disabled" : ""}>Annuler</button></div></div>`;
+  }
+
+  async _relier() {
+    const c = this._confirm;
+    if (!c || this._enCours) return;
+    this._enCours = true; this._render();
+    try {
+      await this._hass.callService("code_pin", "relier_compte", { personne: c.personne, compte: c.compte });
+      this._msg = { ok: true, texte: c.compte === "__aucun__" ? `C'est noté : pas de clavier pour ${c.nomP}.`
+        : c.compte === "__creer__" ? `C'est demandé : le compte UniFi de ${c.nomP} est créé dans la minute, puis l'invitation part.`
+        : `C'est relié. ${c.nomP} devra retaper son code une fois sur un écran.` };
+    } catch (e) {
+      this._msg = { ok: false, texte: (e && e.message) || "Échec : rien n'a été changé." };
+    }
+    this._enCours = false; this._confirm = null; this._render();
+  }
+}
+
+const CSS_COMPTES = `
+ha-card { padding: 12px 16px; }
+.titre { font-size: 1.1em; font-weight: 500; margin-bottom: 8px; }
+.note { margin: 4px 0; color: var(--secondary-text-color, #666); }
+.note.ok { color: var(--success-color, #2e7d32); }
+.pers { border-top: 1px solid var(--divider-color, #ddd); padding: 8px 0; }
+.pers:first-child { border-top: none; }
+.nom { font-weight: 500; margin-bottom: 4px; }
+.nom small { font-weight: 400; color: var(--secondary-text-color, #666); display: block; }
+.cand { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; }
+.cand small { color: var(--secondary-text-color, #666); }
+.conf { background: var(--secondary-background-color, #f2f2f2); border-radius: 8px; padding: 8px; margin: 4px 0 8px; }
+.btns { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.b { border: 1px solid var(--divider-color, #ddd); background: var(--card-background-color, #fff); color: var(--primary-text-color, #222);
+  border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; min-height: 36px; }
+.b.p { background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); border-color: var(--primary-color, #03a9f4); }
+.b:disabled { opacity: .5; cursor: default; }
+.msg { border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; }
+.msg.ok { background: rgba(46,125,50,.12); }
+.msg.err { background: rgba(198,40,40,.12); }
+`;
+
+if (!customElements.get("code-pin-comptes-card")) {
+  customElements.define("code-pin-comptes-card", CodePinComptesCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({ type: "code-pin-comptes-card", name: "Codes d'accès · comptes UniFi à relier",
+    description: "Administrateurs : relier les personnes à leur compte UniFi Access" });
 }

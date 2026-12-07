@@ -58,6 +58,10 @@
         "data": {
           "unifi_portes": "Portes"
         }
+      },
+      "comptes": {
+        "title": "Comptes UniFi Access",
+        "description": "Pour chaque personne, choisir son compte dans UniFi Access (« ≈ » : compte qui lui ressemble). Laisser vide : automatique, par le nom (ou « Noms dans UniFi »). « Créer un compte » : un compte est créé pour elle (adresse e-mail exigée). « Ne pas relier » : pas de clavier pour elle.\n\nChanger de compte retire son code et ses droits « HA · » de l'ancien compte ; la personne retapera son code une fois sur un écran."
       }
     },
     "error": {
@@ -70,7 +74,26 @@
       "ua_refus": "La console a refusé la demande : vérifier la version d'UniFi Access et les droits de la clé.",
       "ua_sans_porte": "Aucune porte sur cette console.",
       "alias_personne": "Ceci ressemble à un nom UniFi : le mettre dans « Noms dans UniFi ». Ici : personne_ici=personne_la_bas (identifiants en minuscules).",
-      "email_invalide": "Une ligne par personne : personne=adresse e-mail valide."
+      "email_invalide": "Une ligne par personne : personne=adresse e-mail valide.",
+      "compte_pris": "Un même compte UniFi ne peut servir qu'à une personne : {conflit}.",
+      "compte_inconnu": "Ce compte n'existe plus dans UniFi Access : en choisir un autre.",
+      "email_manquant": "Pour créer un compte UniFi, indiquez d'abord l'adresse e-mail de la personne dans « Adresses e-mail pour UniFi » (étape précédente) : sans adresse, aucun compte n'est créé ({sans_adresse})."
+    }
+  },
+  "services": {
+    "relier_compte": {
+      "name": "Relier un compte UniFi",
+      "description": "Relie une personne à un compte UniFi Access existant (administrateurs seulement). Le code devra être retapé une fois.",
+      "fields": {
+        "personne": {
+          "name": "Personne",
+          "description": "Identifiant de la personne dans le module (ex. julie)."
+        },
+        "compte": {
+          "name": "Compte UniFi",
+          "description": "Identifiant du compte UniFi Access, ou __creer__ (créer un compte) ou __aucun__ (ne pas relier)."
+        }
+      }
     }
   }
 }

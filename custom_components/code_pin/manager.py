@@ -40,6 +40,7 @@ from .const import (
     CONF_PEER_URL,
     CONF_TABLET,
     CONF_UA_ALIAS,
+    CONF_UA_COMPTES,
     CONF_UA_EMAILS,
     CONF_UA_CLE,
     CONF_UA_HOTE,
@@ -55,6 +56,8 @@ from .const import (
     DEVICE_MAX_FAILURES,
     DEVICE_WINDOW,
     EVENT_ACTION,
+    LIEN_AUCUN,
+    LIEN_CREER,
     GATE_TTL,
     JOURNAL_DAYS,
     JOURNAL_MAX,
@@ -87,7 +90,8 @@ from .pin import (
     verb,
 )
 
-from .unifi_access import DROITS_PROVIDER, Clavier
+from .clavier import SPECIAUX, id_unifi_valide, lire_liens
+from .unifi_access import DROITS_PROVIDER, Clavier, UnifiErreur
 
 _LOGGER = logging.getLogger(__name__)
 REMOTE = "remote_homeassistant"
@@ -166,7 +170,8 @@ class CodePin:
             self.clavier = Clavier(hass, self, o[CONF_UA_HOTE], o[CONF_UA_CLE], bool(o.get(CONF_UA_SSL, False)),
                                    list(o.get(CONF_UA_PORTES) or []), alias, o.get(CONF_UA_LIEU) or "",
                                    {slug(k.removeprefix("person.")): v.strip()
-                                    for k, v in parse_pairs(o.get(CONF_UA_EMAILS)).items()})
+                                    for k, v in parse_pairs(o.get(CONF_UA_EMAILS)).items()},
+                                   lire_liens(o.get(CONF_UA_COMPTES)))
         # claviers des autres Home Assistant (appris à chaque synchronisation) : nom de la liaison →
         # {lieu, a_poser: [clés dont le code y manque], actifs: [clés], t}
         self.claviers_pairs: dict[str, dict[str, Any]] = {}
@@ -921,6 +926,46 @@ class CodePin:
         if autres:
             out["autres_claviers"] = autres
         return out
+
+    async def relier_compte(self, user: User | None, cle: str, compte: str) -> dict[str, Any]:
+        """Action « Relier » (administrateurs) : la personne est reliée à ce compte UniFi Access. Le compte est lu à
+        l'instant sur la console (lecture seule) : il doit exister, être actif et n'être à personne d'autre."""
+        if user is None or not user.is_admin:
+            raise CodeError("droits", "Réservé aux administrateurs.")
+        if self.clavier is None:
+            raise CodeError("clavier_absent", "Aucun clavier UniFi Access réglé sur ce Home Assistant.")
+        p = self.person(cle)
+        if p is None:
+            raise CodeError("personne", "Personne inconnue.")
+        compte = str(compte or "").strip()
+        nom_compte = {LIEN_CREER: "« créer un compte »", LIEN_AUCUN: "« ne pas relier »"}.get(compte)
+        if compte == LIEN_CREER and not self.clavier.email_de(cle, p):
+            raise CodeError("email_manquant", f"Indiquez d'abord l'adresse e-mail de {p['nom']} dans les réglages "
+                                              "(Codes d'accès › Configurer › « Adresses e-mail pour UniFi ») : "
+                                              "sans adresse, aucun compte n'est créé.")
+        if compte not in SPECIAUX:
+            if not id_unifi_valide(compte):
+                raise CodeError("compte", "Identifiant de compte UniFi invalide.")
+            pris = self.clavier.pris(cle)
+            if compte in pris:
+                autre = next((q["nom"] for q in self.persons() if q["key"] != cle and (
+                    self.clavier.liens.get(q["key"]) == compte
+                    or (q["key"] not in self.clavier.liens
+                        and (self.clavier.etat.get(q["key"]) or {}).get("uid") == compte))), "une autre personne")
+                raise CodeError("compte_pris", f"Ce compte UniFi est déjà relié à {autre}.")
+            try:
+                r = await self.clavier.verifier_compte(compte)
+            except UnifiErreur as err:
+                raise CodeError("injoignable", "Console UniFi Access injoignable : réessayer plus tard."
+                                if not err.joignable else f"Compte non lu ({err.code}).") from err
+            if r is None or r.get("statut") == "DEACTIVATED":
+                raise CodeError("compte", "Ce compte UniFi n'existe pas ou est désactivé.")
+            nom_compte = f"« {r['nom']} »"
+        liens = lire_liens(self.entry.options.get(CONF_UA_COMPTES))
+        liens[cle] = compte
+        self._log(None, "clavier", self.identify(user), "ok", f"{p['nom']} relié(e) au compte UniFi {nom_compte}")
+        self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, CONF_UA_COMPTES: liens})
+        return {"personne": cle, "compte": nom_compte}
 
     # ───────── claviers des autres sites ─────────
     def pairs_a_poser(self, key: str) -> list[str]:

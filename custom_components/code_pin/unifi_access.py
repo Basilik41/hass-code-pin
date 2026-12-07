@@ -32,6 +32,9 @@ from .clavier import (
     PREFIXE,
     REFUSE,
     SANS_CODE,
+    SPECIAUX,
+    candidats,
+    code_deja_pris,
     detail_refus,
     droit_par_defaut,
     empreinte,
@@ -46,12 +49,15 @@ from .clavier import (
     politique_voulue,
     refus_du_code,
     semaine_toujours,
+    email_pour,
     email_valide,
+    lire_liens,
+    resume_compte,
     separer_nom,
     trouver_compte,
 )
-from .const import DOMAIN, STORE_VERSION
-from .pin import check_pin, has_code, slug
+from .const import DOMAIN, LIEN_AUCUN, LIEN_CREER, STORE_VERSION
+from .pin import check_pin, has_code
 
 if TYPE_CHECKING:
     from .manager import CodePin
@@ -68,6 +74,11 @@ REFUS_FENETRE = 86400
 INJOIGNABLE = "Console UniFi Access injoignable"
 RELANCE_PANNE = 30            # s : nouvel essai tant que la console ne répond pas
 SIGNAL_CLAVIER = "code_pin_clavier_maj"   # état du clavier changé (capteur de diagnostic)
+MSG_CHANGE = "Compte UniFi changé : taper son code une fois sur un écran d'ici."
+MSG_CREE_ATTENTE = ("Compte UniFi créé, invitation envoyée : en attente de son code (à choisir dans Home Assistant, "
+                    "puis à taper une fois sur un écran d'ici).")
+MSG_CREE = "Compte UniFi créé, invitation envoyée : taper son code une fois sur un écran d'ici."
+ALERTES_MAX = 500             # couples personne / compte déjà signalés (« À relier »), gardés
 
 
 def compte_absent(err: "UnifiErreur") -> bool:
@@ -152,13 +163,17 @@ class Clavier:
 
     def __init__(self, hass: HomeAssistant, mgr: CodePin, hote: str, cle: str, verifier_ssl: bool,
                  portes: list[str], alias: dict[str, str], lieu: str = LIEU_DEFAUT,
-                 emails: dict[str, str] | None = None) -> None:
+                 emails: dict[str, str] | None = None, liens: dict[str, str] | None = None) -> None:
         self.hass, self.mgr = hass, mgr
         self.lieu = nom_lieu(lieu)
         self.client = ClientAccess(hass, hote, cle, verifier_ssl)
         self.portes = [p for p in portes if isinstance(p, str) and p]
         self.alias = alias
         self.emails = {k: v for k, v in (emails or {}).items() if email_valide(v)}
+        self.liens = lire_liens(liens)                # personne → compte UniFi choisi (réglages ou tableau Admin)
+        self.comptes: list[dict[str, Any]] = []       # comptes UniFi lus au dernier tour (résumés : jamais d'adresse)
+        self.comptes_t: float | None = None
+        self.alertes_relier: list[str] = []           # « clé|identifiant » déjà signalés aux administrateurs
         self._store = Store(hass, STORE_VERSION, STORE_CLAVIER, private=True, atomic_writes=True)
         self.etat: dict[str, dict[str, Any]] = {}     # personne → {uid, cree, pin_h, pin_pose, pol, etat, message, t}
         self.objets: dict[str, dict[str, Any]] = {}   # nom UniFi → {id, emp} (politiques / horaires « HA · »)
@@ -174,13 +189,16 @@ class Clavier:
         d = await self._store.async_load() or {}
         self.etat = {k: v for k, v in (d.get("personnes") or {}).items() if isinstance(v, dict)}
         self.objets = {k: v for k, v in (d.get("objets") or {}).items() if isinstance(v, dict)}
+        self.alertes_relier = [x for x in d.get("alertes_relier") or [] if isinstance(x, str)][-ALERTES_MAX:]
         # réglages peut-être corrigés (le module vient d'être rechargé) : les refus de réglage sont réessayés
         for e in self.etat.values():
+            e.pop("creation_bloquee", None)
             if e.pop("bloque_h", None) is not None and e.get("etat") == REFUSE:
                 e.update({"etat": A_FAIRE, "message": "Taper son code une fois sur un écran d'ici."})
 
     async def _sauver(self) -> None:
-        await self._store.async_save({"personnes": self.etat, "objets": self.objets})
+        await self._store.async_save({"personnes": self.etat, "objets": self.objets,
+                                      "alertes_relier": self.alertes_relier[-ALERTES_MAX:]})
         async_dispatcher_send(self.hass, SIGNAL_CLAVIER)
 
     # ───────── droits ─────────
@@ -191,6 +209,8 @@ class Clavier:
         return not any(not ce.disabled_by for ce in self.hass.config_entries.async_entries("roles_acces"))
 
     async def droit(self, p: dict[str, Any]) -> dict[str, Any]:
+        if self.liens.get(p.get("key") or "") == LIEN_AUCUN:
+            return {"autorise": False, "raison": "pas relié à UniFi (réglage « Ne pas relier »)"}
         uid = p.get("user_id")
         if not uid:
             return {"autorise": False, "raison": "personne sans compte"}
@@ -259,6 +279,9 @@ class Clavier:
                 await self._sauver()
                 return self.info(cle)
             try:
+                if not await self._suivre_lien(cle):
+                    await self._sauver()
+                    return self.info(cle)  # ancien compte pas encore nettoyé : rien posé sur le nouveau
                 if await self._verifier_objets():
                     self.hass.async_create_task(self.reconcilier())  # les autres comptes aussi, juste après
                 uid = await self._compte(cle, p)
@@ -328,6 +351,17 @@ class Clavier:
             self._noter(cle, REFUSE, message)
             return
         # code lui-même refusé (déjà pris, forme) : ne plus le reproposer
+        if code_deja_pris(err.code, err.msg):
+            e = self.etat.setdefault(cle, {})
+            alerte = f"deja_pris|{h}"
+            if e.get("alerte") != alerte:
+                e["alerte"] = alerte
+                p = self.mgr.person(cle)
+                nom = (p or {}).get("nom", cle)
+                self.hass.async_create_task(self.mgr._alert(  # noqa: SLF001
+                    f"🔑 Clavier {self.lieu} : UniFi refuse le code de {nom} car il est déjà utilisé (souvent : resté "
+                    f"sur une fiche supprimée dans UniFi Access). {nom} doit choisir un autre code : une fenêtre le "
+                    "lui propose sur son téléphone."))
         champs = {"refus_h": h} if pin_change else {}
         if champs:
             maint = time.time()
@@ -344,7 +378,10 @@ class Clavier:
     # ───────── comptes UniFi ─────────
     async def _compte(self, cle: str, p: dict[str, Any]) -> str:
         e = self.etat.get(cle) or {}
-        if e.get("uid"):
+        lien = self.liens.get(cle)
+        if lien and lien not in SPECIAUX:
+            return await self._compte_choisi(cle, p, lien)
+        if e.get("uid") and (lien != LIEN_CREER or e.get("cree")):
             try:
                 u = await self.client.req("GET", f"/users/{e['uid']}")
                 if isinstance(u, dict) and str(u.get("status") or "").upper() != "DEACTIVATED":
@@ -352,26 +389,34 @@ class Clavier:
             except UnifiErreur as err:
                 if not compte_absent(err):
                     raise
-        tous = await self.client.liste("/users")
+        pris = self.pris(cle)
+        tous = [u for u in await self.client.liste("/users") if str(u.get("id") or "") not in pris]
         repere = f"ha-{cle}"[:30]
         par_num = [u for u in tous if u.get("employee_number") == repere and u.get("id")
                    and str(u.get("status") or "").upper() != "DEACTIVATED"]
         if len(par_num) == 1:
             uid, cree = str(par_num[0]["id"]), True
         else:
-            uid, raison = trouver_compte(p["nom"], self.alias_de(cle, p), tous)
+            # « Créer un compte » : jamais relié par le nom
+            uid, raison = (None, "aucun") if lien == LIEN_CREER else trouver_compte(p["nom"], self.alias_de(cle, p),
+                                                                                       tous)
             cree = False
             if uid is None and raison == "plusieurs":
                 raise UnifiErreur("PLUSIEURS", "Plusieurs comptes UniFi portent ce nom : régler la correspondance "
                                                "dans les options (« Noms dans UniFi »).")
             if uid is None:
                 email = self.email_de(cle, p)
+                if not email and lien == LIEN_CREER:
+                    raise UnifiErreur("EMAIL_MANQUANT", f"Pour créer le compte UniFi de {p['nom']}, indiquez son "
+                                                        "adresse e-mail dans les réglages (Codes d'accès › Configurer "
+                                                        "› « Adresses e-mail pour UniFi ») : sans adresse, aucun "
+                                                        "compte n'est créé.")
                 if not email:
                     raise UnifiErreur("EMAIL_MANQUANT", f"Aucun compte UniFi au nom de « {p['nom']} » : indiquer son "
                                                         "adresse e-mail dans les options (« Adresses e-mail pour "
                                                         "UniFi ») pour le créer, ou le relier à un compte existant "
                                                         "(« Noms dans UniFi »).")
-                prenom, nom = separer_nom(p["nom"])
+                prenom, nom = separer_nom(self.alias_de(cle, p) or p["nom"])
                 u = await self.client.req("POST", "/users", json={
                     "first_name": prenom, "last_name": nom, "employee_number": repere, "user_email": email,
                     "onboard_time": int(time.time())})
@@ -381,13 +426,85 @@ class Clavier:
         self.etat.setdefault(cle, {}).update({"uid": uid, "cree": cree or bool(e.get("cree") and e.get("uid") == uid)})
         return uid
 
+    async def _compte_choisi(self, cle: str, p: dict[str, Any], uid: str) -> str:
+        """Compte UniFi choisi par un administrateur : il doit exister, être actif et n'être à personne d'autre."""
+        if uid in self.pris(cle):
+            raise UnifiErreur("COMPTE_DEJA_PRIS", f"Le compte UniFi choisi pour « {p['nom']} » est aussi relié à une "
+                                                  "autre personne : en choisir un autre (Codes d'accès › Configurer).")
+        try:
+            u = await self.client.req("GET", f"/users/{uid}")
+        except UnifiErreur as err:
+            if not compte_absent(err):
+                raise
+            u = None
+        if not isinstance(u, dict) or str(u.get("status") or "").upper() == "DEACTIVATED":
+            raise UnifiErreur("COMPTE_RELIE_ABSENT", f"Le compte UniFi choisi pour « {p['nom']} » n'existe plus ou "
+                                                     "est désactivé : en choisir un autre (Codes d'accès › Configurer).")
+        cree = str(u.get("employee_number") or "") == f"ha-{cle}"[:30]
+        self.etat.setdefault(cle, {}).update({"uid": uid, "cree": cree})
+        return uid
+
+    async def _creer_si_demande(self, cle: str, p: dict[str, Any], d: dict[str, Any]) -> bool:
+        """« Créer un compte » choisi : le compte est créé tout de suite (adresse e-mail, ID employé « ha-<clé> »,
+        arrivée), puis l'invitation UniFi est envoyée. Droits « HA · » et code viendront quand la personne tapera
+        son code. Sans adresse ou refus de UniFi : rien de créé, l'état le dit, pas de nouvel essai avant un
+        changement de réglage. Faux : rien d'autre à faire pour cette personne à ce tour."""
+        e = self.etat.get(cle) or {}
+        if self.liens.get(cle) != LIEN_CREER or e.get("uid") or not d.get("autorise"):
+            return True
+        email = self.email_de(cle, p) or ""
+        bloque = hashlib.sha256(email.lower().encode()).hexdigest()[:16]
+        if e.get("creation_bloquee") == bloque:
+            return False
+        try:
+            uid = await self._compte(cle, p)
+            await self._inviter(cle, p, uid)
+        except UnifiErreur as err:
+            if not err.joignable:
+                raise
+            self._echec(cle, err)
+            self.etat.setdefault(cle, {})["creation_bloquee"] = bloque
+            return False
+        e = self.etat.setdefault(cle, {})
+        if e.get("cree"):
+            self._noter(cle, A_FAIRE, MSG_CREE)
+            _LOGGER.info("Compte UniFi créé — clavier « %s », personne « %s »", self.lieu, cle)
+        return True
+
+    def pris(self, cle: str) -> set[str]:
+        """Comptes UniFi d'autres personnes : choisis pour elles, ou en service chez elles sans choix réglé."""
+        out = {v for k, v in self.liens.items() if k != cle and v not in SPECIAUX}
+        out |= {str(e["uid"]) for k, e in self.etat.items()
+                if k != cle and e.get("uid") and k not in self.liens}
+        return out
+
+    async def _suivre_lien(self, cle: str) -> bool:
+        """Compte choisi différent de celui en service : code et droits « HA · » retirés de l'ancien compte, puis
+        la personne retape son code une fois. Faux tant que l'ancien compte n'a pas pu être nettoyé."""
+        lien = self.liens.get(cle)
+        e = self.etat.get(cle) or {}
+        uid = e.get("uid")
+        if not uid or not lien or lien == LIEN_AUCUN:
+            return True
+        if (lien == LIEN_CREER and e.get("cree")) or uid == lien:
+            return True
+        if e.get("pin_pose") or e.get("pol"):
+            await self._retirer(cle, A_FAIRE, MSG_CHANGE)
+            e = self.etat.get(cle) or {}
+            if e.get("pin_pose") or e.get("pol"):
+                return False
+        e = self.etat.setdefault(cle, {})
+        for k in ("bloque_h", "refus_h", "alerte", "invite", "invite_t", "dernier_refus", "unifi"):
+            e.pop(k, None)
+        e.update({"uid": None, "cree": False, "pin_h": None, "pin_pose": False, "pol": None})
+        self._noter(cle, A_FAIRE, MSG_CHANGE)
+        _LOGGER.info("Compte UniFi changé — clavier « %s », personne « %s »", self.lieu, cle)
+        return True
+
     def email_de(self, cle: str, p: dict[str, Any]) -> str | None:
         """Adresse du compte UniFi à créer : par la clé de la personne, sa fiche ou son nom (« aide_menagere » pour
         un compte sans fiche Personne, dont la clé n'est pas connue de l'administrateur)."""
-        for k in (cle, str(p.get("entity_id") or "").split(".", 1)[-1], slug(p.get("nom") or "")):
-            if k and self.emails.get(k):
-                return self.emails[k]
-        return None
+        return email_pour(self.emails, cle, p.get("entity_id"), p.get("nom"))
 
     async def _inviter(self, cle: str, p: dict[str, Any], uid: str) -> None:
         """Compte créé par Home Assistant : invitation UniFi (compte complet) envoyée une fois par adresse. Un compte
@@ -555,6 +672,9 @@ class Clavier:
                 e = self.etat.get(cle) or {}
                 rec = self.mgr.codes.get(cle)
                 try:
+                    if p is not None and not await self._suivre_lien(cle):
+                        continue
+                    e = self.etat.get(cle) or {}
                     if p is None:
                         partage = e.get("uid") and any(
                             k != cle and k in personnes and x.get("uid") == e.get("uid") for k, x in self.etat.items())
@@ -566,9 +686,14 @@ class Clavier:
                             await self._retirer(cle, INACTIF, "personne retirée")
                         continue
                     d = await self.droit(p)
+                    if not await self._creer_si_demande(cle, p, d):
+                        continue
+                    e = self.etat.get(cle) or {}
                     if not has_code(rec):
-                        if e.get("pin_pose") or e.get("pol") or e.get("etat") != SANS_CODE:
-                            await self._retirer(cle, SANS_CODE, "")
+                        msg = MSG_CREE_ATTENTE if self.liens.get(cle) == LIEN_CREER and e.get("cree") \
+                            and e.get("uid") else ""
+                        if e.get("pin_pose") or e.get("pol") or e.get("etat") != SANS_CODE or e.get("message") != msg:
+                            await self._retirer(cle, SANS_CODE, msg)
                         continue
                     if not d["autorise"]:
                         if e.get("pin_pose") or e.get("pol") or e.get("etat") != INACTIF \
@@ -583,7 +708,8 @@ class Clavier:
                             A_FAIRE, "Taper son code une fois sur un écran d'ici.")
                         if e.get("pin_pose") or e.get("pol"):
                             await self._retirer(cle, etat, msg)
-                        elif e.get("etat") != etat or (etat == A_FAIRE and e.get("message") != msg):
+                        elif e.get("etat") != etat or (etat == A_FAIRE
+                                                        and e.get("message") not in (msg, MSG_CHANGE, MSG_CREE)):
                             self._noter(cle, etat, msg)
                         continue
                     if e.get("pin_pose") and e.get("uid"):
@@ -605,6 +731,8 @@ class Clavier:
                         break
             if self.erreur is None:
                 await self._relever(set(personnes))
+                await self._lire_comptes()
+                await self._alerter_a_relier()
             self.derniere = time.time()
             if self.erreur is None:
                 self._disparus.clear()
@@ -657,9 +785,86 @@ class Clavier:
                                   if isinstance(e.get("dernier_refus"), dict) else None),
                 "vu_dans_unifi": ({**e["unifi"], "t": _iso(e["unifi"].get("t"))}
                                   if isinstance(e.get("unifi"), dict) else None),
+                "liaison": self.type_lien(cle),
             }
         return {"lieu": self.lieu, "console": self.erreur or "joignable", "dernier_tour": _iso(self.derniere),
-                "portes": len(self.portes), "objets_ha": sorted(self.objets), "personnes": personnes}
+                "portes": len(self.portes), "objets_ha": sorted(self.objets), "personnes": personnes,
+                "comptes_lus": _iso(self.comptes_t), "a_relier": self.a_relier()}
+
+    # ───────── comptes à relier (1.5.0) ─────────
+    def type_lien(self, cle: str) -> str:
+        lien = self.liens.get(cle)
+        return {None: "automatique", LIEN_CREER: "créer un compte", LIEN_AUCUN: "ne pas relier"}.get(lien, "choisi")
+
+    async def _lire_comptes(self) -> None:
+        """Liste des comptes UniFi (lecture seule), résumée : jamais d'adresse ni de code gardés."""
+        try:
+            tous = await self.client.liste("/users")
+        except UnifiErreur as err:
+            _LOGGER.debug("Comptes UniFi non lus (%s)", err.code)
+            return
+        self.comptes = [r for r in (resume_compte(u) for u in tous) if r is not None]
+        self.comptes_t = time.time()
+
+    def a_relier(self) -> list[dict[str, Any]]:
+        """Personnes sans compte choisi dont le clavier ne marche pas faute de compte (aucun compte trouvé, ou
+        compte refusé par UniFi), avec leurs comptes candidats. Jamais d'adresse ni de code."""
+        if not self.comptes_t:
+            return []
+        out = []
+        for p in self.mgr.persons():
+            cle = p["key"]
+            e = self.etat.get(cle) or {}
+            etat = self.info(cle)["etat"]
+            if self.liens.get(cle) == LIEN_CREER:
+                # « Créer un compte » choisi : suivi jusqu'à ce que le code marche (adresse manquante, compte créé et
+                # invitation envoyée, ou refus de UniFi), sans autre compte proposé
+                if etat not in (ACTIF, INACTIF):
+                    out.append({"cle": cle, "nom": p["nom"], "etat": etat, "message": e.get("message") or "",
+                                "adresse_reglee": bool(self.email_de(cle, p)), "creation": True,
+                                "compte_cree": bool(e.get("uid")), "candidats": []})
+                continue
+            if cle in self.liens:
+                continue
+            # compte en service qui marche, ou pas encore essayé : rien à relier. Un compte qui a refusé le code
+            # (même remis « à faire » par un redémarrage) reste proposé.
+            if etat in (INACTIF, SANS_CODE) or (e.get("uid") and etat != REFUSE
+                                                 and not (etat == A_FAIRE and e.get("dernier_refus"))):
+                continue
+            out.append({"cle": cle, "nom": p["nom"], "etat": etat, "message": e.get("message") or "",
+                        "adresse_reglee": bool(self.email_de(cle, p)), "creation": False, "compte_cree": False,
+                        "candidats": candidats(cle, p["nom"], self.alias_de(cle, p), self.comptes, self.pris(cle),
+                                               e.get("uid"))})
+        return out
+
+    async def _alerter_a_relier(self) -> None:
+        """Un compte UniFi ressemble à une personne à relier : une alerte aux administrateurs, une seule fois par
+        couple personne / compte (gardé même après un redémarrage)."""
+        deja = set(self.alertes_relier)
+        for x in self.a_relier():
+            nouveaux = [c for c in x["candidats"] if c["ressemble"] and not c["actuel"]
+                        and f"{x['cle']}|{c['id']}" not in deja]
+            if not nouveaux:
+                continue
+            for c in nouveaux:
+                self.alertes_relier.append(f"{x['cle']}|{c['id']}")
+            noms = ", ".join(f"« {c['nom']} »" for c in nouveaux)
+            pluriel = "s" if len(nouveaux) > 1 else ""
+            await self.mgr._alert(  # noqa: SLF001
+                f"🔗 Clavier {self.lieu} : {x['nom']} n'a pas encore de compte UniFi qui marche. Compte{pluriel} "
+                f"UniFi qui pourrai{'en' if pluriel else ''}t être le sien : {noms}. Pour choisir : tableau Admin "
+                "(« Comptes UniFi à relier »), ou Paramètres › Appareils et services › Codes d'accès › Configurer.")
+        self.alertes_relier = self.alertes_relier[-ALERTES_MAX:]
+
+    async def verifier_compte(self, uid: str) -> dict[str, Any] | None:
+        """Compte UniFi lu à l'instant (lecture seule) : résumé, ou None s'il n'existe pas."""
+        try:
+            u = await self.client.req("GET", f"/users/{uid}")
+        except UnifiErreur as err:
+            if compte_absent(err):
+                return None
+            raise
+        return resume_compte(u) if isinstance(u, dict) else None
 
     def etats(self) -> list[dict[str, Any]]:
         out = []

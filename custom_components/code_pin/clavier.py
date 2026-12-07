@@ -12,6 +12,8 @@ import unicodedata
 from datetime import date, datetime
 from typing import Any
 
+from .const import LIEN_AUCUN, LIEN_CREER
+
 PREFIXE = "HA · "                     # objets UniFi créés par le module (politiques, horaires)
 LIEU_DEFAUT = "Portail"               # nom du clavier (porte) sur ce site : « Portail », « Sellerie »…
 NOM_TOUJOURS = f"{PREFIXE}{LIEU_DEFAUT} · toujours"
@@ -211,6 +213,14 @@ def refus_du_code(code: str | None, msg: str | None) -> bool:
     return "PIN" in str(code or "").upper() or bool(re.search(r"\bpin\b", str(msg or ""), re.I))
 
 
+def code_deja_pris(code: str | None, msg: str | None) -> bool:
+    """UniFi refuse le code parce qu'il sert déjà (souvent : resté sur une fiche supprimée dans UniFi Access)."""
+    c = str(code or "").upper()
+    m = str(msg or "")
+    pin = "PIN" in c or re.search(r"\bpin\b", m, re.I)
+    return bool(pin and (re.search(r"EXIST|DUPLIC|USED", c) or re.search(r"exist|duplicate|already|in use", m, re.I)))
+
+
 def message_refus(code: str | None, msg: str | None) -> str:
     """Refus de UniFi en clair, sans jamais recopier un code."""
     c = str(code or "").upper()
@@ -220,7 +230,8 @@ def message_refus(code: str | None, msg: str | None) -> str:
         return "Ce code ne peut pas servir au clavier : choisissez-en un autre."
     if pin:
         return "Code refusé par le clavier (longueur ou forme) : choisissez-en un autre."
-    if c in ("PLUSIEURS", "CREATION", "POLITIQUES_ILLISIBLES", "EMAIL_MANQUANT", "INVITATION") and m:
+    if c in ("PLUSIEURS", "CREATION", "POLITIQUES_ILLISIBLES", "EMAIL_MANQUANT", "INVITATION",
+             "COMPTE_RELIE_ABSENT", "COMPTE_DEJA_PRIS") and m:
         return re.sub(r"\d{4,}", "…", m)[:200]  # refus de Home Assistant lui-même : son message tel quel
     if "PERMISSION" in c or "AUTH" in c or "TOKEN" in c:
         return "Clé UniFi Access sans les droits nécessaires (utilisateurs, politiques)."
@@ -250,3 +261,113 @@ def pin_present(u: Any) -> bool | None:
     if isinstance(pc, dict):
         return bool(pc.get("token") or pc.get("pin_code") or pc.get("id"))
     return bool(pc)
+
+
+# ───────── comptes UniFi à relier (1.5.0) ─────────
+SPECIAUX = (LIEN_CREER, LIEN_AUCUN)
+_ID_UNIFI = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+CANDIDATS_MAX = 10
+_STATUTS = {"ACTIVE": "actif", "PENDING": "en attente", "DEACTIVATED": "désactivé"}
+
+
+def id_unifi_valide(v: Any) -> bool:
+    return isinstance(v, str) and bool(_ID_UNIFI.match(v))
+
+
+def lire_liens(brut: Any) -> dict[str, str]:
+    """Option « unifi_comptes » contrôlée : {clé de personne: identifiant UniFi, « créer » ou « ne pas relier »}."""
+    out: dict[str, str] = {}
+    if not isinstance(brut, dict):
+        return out
+    for k, v in brut.items():
+        if isinstance(k, str) and re.fullmatch(r"[a-z0-9_]{1,64}", k) and (v in SPECIAUX or id_unifi_valide(v)):
+            out[k] = v
+    return out
+
+
+def nom_affiche(u: dict[str, Any]) -> str:
+    """Nom d'un compte UniFi tel qu'on le montre (« Julie · » → « Julie »)."""
+    full = u.get("full_name") or f"{u.get('first_name') or ''} {u.get('last_name') or ''}"
+    t = re.sub(r"[\x00-\x1f]+", " ", str(full)).replace("·", " ")
+    return re.sub(r"\s+", " ", t).strip()[:80] or "(sans nom)"
+
+
+def resume_compte(u: dict[str, Any]) -> dict[str, Any] | None:
+    """Ce qu'on garde d'un compte UniFi : identifiant, nom, adresse oui/non, code oui/non, statut. Jamais l'adresse
+    elle-même ni le code."""
+    if not isinstance(u, dict) or not id_unifi_valide(str(u.get("id") or "")):
+        return None
+    return {"id": str(u["id"]), "nom": nom_affiche(u), "adresse": bool(u.get("user_email")),
+            "code": pin_present(u), "statut": str(u.get("status") or "ACTIVE").upper(),
+            "repere": str(u.get("employee_number") or "")[:40]}
+
+
+def statut_lisible(statut: Any) -> str:
+    s = str(statut or "").upper()
+    return _STATUTS.get(s, s.lower() or "inconnu")
+
+
+def libelle_compte(r: dict[str, Any]) -> str:
+    """« Melledegestjulie — adresse : oui · code : non · actif » (liste déroulante des réglages)."""
+    code = "?" if r.get("code") is None else ("oui" if r.get("code") else "non")
+    t = (f"{r['nom']} — adresse : {'oui' if r.get('adresse') else 'non'} · code : {code} · "
+         f"{statut_lisible(r.get('statut'))}")
+    if str(r.get("repere") or "").startswith("ha-"):
+        t += " · créé par Home Assistant"
+    return t
+
+
+def ressemble(cle: str, nom: str, alias: str | None, r: dict[str, Any]) -> bool:
+    """Le compte UniFi ressemble-t-il à la personne ? Compte créé pour elle (« ha-<clé> »), ou un mot de son nom
+    (3 lettres au moins) identique à un mot du compte, ou contenu dans le compte (4 lettres au moins : « julie »
+    dans « Melledegestjulie »). Accents, casse et ponctuation ignorés."""
+    if r.get("repere") and r.get("repere") == f"ha-{cle}"[:30]:
+        return True
+    mots = {m for m in (normaliser(nom).split() + normaliser(alias).split()) if len(m) >= 3}
+    un = normaliser(r.get("nom"))
+    mots_u = set(un.split())
+    compact = un.replace(" ", "")
+    return any(m in mots_u or (len(m) >= 4 and m in compact) for m in mots)
+
+
+def candidats(cle: str, nom: str, alias: str | None, comptes: list[dict[str, Any]], pris: set[str],
+              actuel: str | None = None) -> list[dict[str, Any]]:
+    """Comptes UniFi proposés pour une personne : celui qu'elle a déjà (même en panne), puis ceux qui lui
+    ressemblent. Jamais un compte désactivé ni un compte déjà relié à une autre personne."""
+    out = []
+    for r in comptes:
+        if not r or r["id"] in pris or r.get("statut") == "DEACTIVATED":
+            continue
+        est_actuel = bool(actuel) and r["id"] == actuel
+        res = ressemble(cle, nom, alias, r)
+        if not (est_actuel or res):
+            continue
+        out.append({"id": r["id"], "nom": r["nom"], "adresse": bool(r.get("adresse")), "code": r.get("code"),
+                    "statut": statut_lisible(r.get("statut")), "actuel": est_actuel, "ressemble": res,
+                    "cree_par_ha": str(r.get("repere") or "").startswith("ha-")})
+    out.sort(key=lambda c: (not c["actuel"], c["nom"].lower()))
+    return out[:CANDIDATS_MAX]
+
+
+def doublons(liens: dict[str, str], autres: dict[str, str] | None = None) -> list[tuple[str, str]]:
+    """Comptes UniFi reliés à deux personnes : [(personne, personne)]. « autres » : comptes en service des
+    personnes sans choix (relié automatiquement)."""
+    vus: dict[str, str] = {}
+    out = []
+    for cle, uid in [*liens.items(), *(autres or {}).items()]:
+        if not uid or uid in SPECIAUX:
+            continue
+        if uid in vus and vus[uid] != cle:
+            out.append((vus[uid], cle))
+        vus.setdefault(uid, cle)
+    return out
+
+
+def email_pour(emails: dict[str, str], cle: str, entity_id: Any, nom: Any) -> str | None:
+    """Adresse réglée pour une personne : par sa clé, sa fiche Personne ou son nom (« aide_menagere »)."""
+    from .pin import slug
+
+    for k in (cle, str(entity_id or "").split(".", 1)[-1], slug(nom or "")):
+        if k and emails.get(k):
+            return emails[k]
+    return None

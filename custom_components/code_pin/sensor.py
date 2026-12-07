@@ -1,5 +1,7 @@
 """Capteur de diagnostic du clavier UniFi Access : état de chaque personne, dernier refus et ce que la console a
-vraiment (compte, code posé ou non, droits). Jamais de code, d'empreinte ni d'identifiant UniFi."""
+vraiment (compte, code posé ou non, droits). Jamais de code, d'empreinte ni d'adresse e-mail. Seule la liste
+« a_relier » (personnes sans compte UniFi qui marche) donne l'identifiant UniFi des comptes candidats, pour le bouton
+« Relier » du tableau Admin (action réservée aux administrateurs)."""
 from __future__ import annotations
 
 from typing import Any
@@ -28,7 +30,8 @@ class ClavierDiagnostic(SensorEntity):
     _attr_has_entity_name = False
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:dialpad"
-    _unrecorded_attributes = frozenset({"personnes", "objets_ha", "portes", "dernier_tour"})
+    _unrecorded_attributes = frozenset({"personnes", "objets_ha", "portes", "dernier_tour", "a_relier",
+                                       "comptes_lus"})
 
     def __init__(self, entry: ConfigEntry, mgr: Any) -> None:
         self._mgr = mgr

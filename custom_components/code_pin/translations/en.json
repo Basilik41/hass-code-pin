@@ -58,6 +58,10 @@
         "data": {
           "unifi_portes": "Doors"
         }
+      },
+      "comptes": {
+        "title": "UniFi Access accounts",
+        "description": "For each person, choose their UniFi Access account (« ≈ »: looks like them). Empty: automatic, by name (or « Names in UniFi »). « Create an account »: an account is created (e-mail address required). « Do not link »: no keypad for them.\n\nChanging account removes the PIN and « HA · » rights from the old account; the person types their PIN once again on a screen."
       }
     },
     "error": {
@@ -70,7 +74,26 @@
       "ua_refus": "The console refused the request.",
       "ua_sans_porte": "No door on this console.",
       "alias_personne": "This looks like a UniFi name: put it in « Names in UniFi »; here: person_here=person_there (lowercase identifiers).",
-      "email_invalide": "One line per person: person=valid e-mail address."
+      "email_invalide": "One line per person: person=valid e-mail address.",
+      "compte_pris": "A UniFi account can only be used by one person: {conflit}.",
+      "compte_inconnu": "This account no longer exists in UniFi Access: choose another one.",
+      "email_manquant": "To create a UniFi account, first enter the person's e-mail address in « Adresses e-mail pour UniFi » (previous step): without an address, no account is created ({sans_adresse})."
+    }
+  },
+  "services": {
+    "relier_compte": {
+      "name": "Link a UniFi account",
+      "description": "Links a person to an existing UniFi Access account (administrators only). The PIN must be typed once again.",
+      "fields": {
+        "personne": {
+          "name": "Person",
+          "description": "Person key in the module (e.g. julie)."
+        },
+        "compte": {
+          "name": "UniFi account",
+          "description": "UniFi Access account id, or __creer__ (create an account) or __aucun__ (do not link)."
+        }
+      }
     }
   }
 }

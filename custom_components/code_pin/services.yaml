@@ -1,0 +1,11 @@
+relier_compte:
+  fields:
+    personne:
+      required: true
+      example: julie
+      selector:
+        text:
+    compte:
+      required: true
+      selector:
+        text:

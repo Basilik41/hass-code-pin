@@ -33,6 +33,7 @@ from .const import (
     CONF_TABLET,
     CONF_UA_ALIAS,
     CONF_UA_CLE,
+    CONF_UA_COMPTES,
     CONF_UA_EMAILS,
     CONF_UA_HOTE,
     CONF_UA_LIEU,
@@ -42,6 +43,8 @@ from .const import (
     DEFAULT_NOTIFY,
     DEFAULT_TABLET,
     DOMAIN,
+    LIEN_AUCUN,
+    LIEN_CREER,
     MODE_BLOCAGE,
     MODE_OBSERVATION,
 )
@@ -95,10 +98,28 @@ def _emails_douteux(texte: Any) -> bool:
     return len(paires) != len(lignes) or not all(email_valide(v) for v in paires.values())
 
 
+def _personnes(hass, entry) -> list[dict[str, Any]]:
+    """Personnes à relier : celles du module s'il tourne (comptes sans fiche compris), sinon les fiches Personne."""
+    from .pin import slug
+
+    mgr = getattr(entry, "runtime_data", None)
+    if mgr is not None and hasattr(mgr, "persons"):
+        return mgr.persons()
+    return sorted(({"key": slug(st.entity_id.split(".", 1)[1]), "nom": st.name, "entity_id": st.entity_id}
+                   for st in hass.states.async_all("person")), key=lambda p: p["nom"].lower())
+
+
+def _champs(personnes: list[dict[str, Any]]) -> dict[str, str]:
+    """Nom du champ (affiché tel quel) → clé de la personne. Homonymes départagés par la clé."""
+    noms = [p["nom"] for p in personnes]
+    return {(p["nom"] if noms.count(p["nom"]) == 1 else f"{p['nom']} ({p['key']})"): p["key"] for p in personnes}
+
+
 class CodePinOptions(OptionsFlow):
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
         self._portes: list[dict] = []
+        self._comptes: list[dict[str, Any]] | None = None
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
@@ -120,7 +141,7 @@ class CodePinOptions(OptionsFlow):
                 errors[CONF_UA_EMAILS] = "email_invalide"
             if not errors:
                 self._data = {**user_input, CONF_PEER_URL: url, CONF_PEER_TOKEN: tok, CONF_UA_HOTE: hote,
-                              CONF_UA_CLE: cle if hote else ""}
+                              CONF_UA_CLE: cle if hote else "", CONF_UA_COMPTES: dict(o.get(CONF_UA_COMPTES) or {})}
                 if not hote:  # clavier coupé : clé et portes oubliées
                     self._data.update({CONF_UA_CLE: "", CONF_UA_PORTES: []})
                     return self.async_create_entry(data=self._data)
@@ -180,7 +201,8 @@ class CodePinOptions(OptionsFlow):
             if not portes:
                 errors[CONF_UA_PORTES] = "porte_manquante"
             else:
-                return self.async_create_entry(data={**self._data, CONF_UA_PORTES: portes})
+                self._data[CONF_UA_PORTES] = portes
+                return await self.async_step_comptes()
         else:
             client = ClientAccess(self.hass, self._data[CONF_UA_HOTE], self._data[CONF_UA_CLE],
                                   bool(self._data.get(CONF_UA_SSL)))
@@ -202,3 +224,88 @@ class CodePinOptions(OptionsFlow):
             options=[SelectOptionDict(value=str(d["id"]), label=str(d.get("full_name") or d.get("name") or d["id"]))
                      for d in self._portes], multiple=True, mode=SelectSelectorMode.LIST))})
         return self.async_show_form(step_id="portes", data_schema=schema, errors=errors)
+
+    async def async_step_comptes(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Pour chaque personne : son compte UniFi Access (lu sur la console, lecture seule). Vide : automatique
+        (même nom, ou « Noms dans UniFi »). Jamais deviné : rien n'est présélectionné sans compte déjà relié."""
+        from .clavier import SPECIAUX, doublons, email_pour, libelle_compte, lire_liens, resume_compte, ressemble
+        from .pin import parse_pairs, slug
+        from .unifi_access import ClientAccess, UnifiErreur
+
+        avant = lire_liens(self._data.get(CONF_UA_COMPTES))
+        if self._comptes is None:
+            client = ClientAccess(self.hass, self._data[CONF_UA_HOTE], self._data[CONF_UA_CLE],
+                                  bool(self._data.get(CONF_UA_SSL)))
+            try:
+                self._comptes = [r for r in (resume_compte(u) for u in await client.liste("/users")) if r]
+            except UnifiErreur:
+                # comptes illisibles : choix déjà faits gardés tels quels, rien d'autre changé
+                return self.async_create_entry(data={**self._data, CONF_UA_COMPTES: avant})
+        comptes = self._comptes
+        ids = {r["id"] for r in comptes}
+        personnes = _personnes(self.hass, self.config_entry)
+        champs = _champs(personnes)
+        mgr = getattr(self.config_entry, "runtime_data", None)
+        clav = getattr(mgr, "clavier", None)
+        etat = clav.etat if clav is not None else {}
+        alias = clav.alias if clav is not None else {}
+        errors: dict[str, str] = {}
+        placeholders = {"conflit": "", "sans_adresse": ""}
+        emails = {slug(k.removeprefix("person.")): v.strip() for k, v in parse_pairs(self._data.get(CONF_UA_EMAILS)).items()}
+        if user_input is not None:
+            sans_adresse: list[str] = []
+            liens: dict[str, str] = {}
+            for champ, cle in champs.items():
+                v = user_input.get(champ)
+                if not v:
+                    continue  # vide : automatique
+                if v not in SPECIAUX and v not in ids:
+                    errors[champ] = "compte_inconnu"
+                    continue
+                p = next(q for q in personnes if q["key"] == cle)
+                if v == LIEN_CREER and not (e := etat.get(cle) or {}).get("uid") and not email_pour(
+                        emails, cle, p.get("entity_id"), p.get("nom")):
+                    # pas de compte local sans adresse : UniFi n'enverrait pas d'invitation
+                    errors[champ] = "email_manquant"
+                    sans_adresse.append(p["nom"])
+                    continue
+                liens[cle] = v
+            # comptes en service des personnes laissées en automatique : un compte ne sert qu'à une personne
+            autres = {cle: str(e["uid"]) for cle, e in etat.items()
+                      if cle not in liens and e.get("uid") and cle in champs.values()}
+            placeholders["sans_adresse"] = ", ".join(sans_adresse)
+            dbl = doublons(liens, autres)
+            if dbl and not errors:
+                noms = {c: n for n, c in champs.items()}
+                placeholders["conflit"] = ", ".join(f"{noms.get(a, a)} et {noms.get(b, b)}" for a, b in dbl)
+                errors["base"] = "compte_pris"
+            if not errors:
+                # personnes retirées de Home Assistant : leur choix est gardé (elles peuvent revenir)
+                garde = {k: v for k, v in avant.items() if k not in champs.values()}
+                return self.async_create_entry(data={**self._data, CONF_UA_COMPTES: {**garde, **liens}})
+        schema: dict = {}
+        for champ, cle in champs.items():
+            p = next(q for q in personnes if q["key"] == cle)
+            al = alias.get(cle) or alias.get(str(p.get("entity_id") or "").split(".", 1)[-1])
+            e = etat.get(cle) or {}
+            proches = sorted((r for r in comptes if r["statut"] != "DEACTIVATED" and ressemble(cle, p["nom"], al, r)),
+                             key=lambda r: r["nom"].lower())
+            reste = sorted((r for r in comptes if r not in proches and (r["statut"] != "DEACTIVATED"
+                                                                         or r["id"] in (avant.get(cle), e.get("uid")))),
+                           key=lambda r: r["nom"].lower())
+            opts = [SelectOptionDict(value=LIEN_CREER, label="Créer un compte UniFi pour cette personne"),
+                    SelectOptionDict(value=LIEN_AUCUN, label="Ne pas relier (pas de clavier)")]
+            opts += [SelectOptionDict(value=r["id"], label=("≈ " if r in proches else "") + libelle_compte(r))
+                     for r in [*proches, *reste]]
+            if user_input is not None:
+                pre = user_input.get(champ)
+            elif cle in avant and (avant[cle] in SPECIAUX or avant[cle] in ids):
+                pre = avant[cle]
+            elif e.get("uid") in ids and e.get("etat") == "actif":
+                pre = e["uid"]  # compte déjà en service et qui marche
+            else:
+                pre = None  # jamais deviné
+            schema[vol.Optional(champ, description={"suggested_value": pre} if pre else None)] = SelectSelector(
+                SelectSelectorConfig(options=opts, mode=SelectSelectorMode.DROPDOWN))
+        return self.async_show_form(step_id="comptes", data_schema=vol.Schema(schema), errors=errors,
+                                    description_placeholders=placeholders)

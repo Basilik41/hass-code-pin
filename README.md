@@ -17,6 +17,14 @@ Code personnel pour les actions sensibles : portes, serrures, alarmes, surveilla
 - Un code tapé sur un autre site relié est aussi posé sur le clavier de ce site.
 - Capteur de diagnostic `sensor.codes_d_acces_clavier_<lieu>` : état de chaque personne, jamais de code, d'empreinte ni d'adresse.
 
+### Relier une personne à son compte UniFi (1.5.0)
+
+- **Réglages** (Paramètres › Appareils et services › Codes d'accès › Configurer, après le choix des portes) : pour chaque personne, une liste des comptes UniFi Access lus sur la console (nom, adresse oui/non, code oui/non, statut ; « ≈ » = compte qui lui ressemble), plus « Créer un compte UniFi » et « Ne pas relier ». Vide = automatique, par le nom ou « Noms dans UniFi » (comme avant). Rien n'est présélectionné sauf un compte déjà choisi ou déjà en service et qui marche. Un compte ne peut servir qu'à une personne.
+- **Tableau Admin** : carte `custom:code-pin-comptes-card` (personnes sans compte UniFi qui marche, comptes candidats, bouton « Relier » avec confirmation). Elle appelle l'action `code_pin.relier_compte` (`personne`, `compte` : identifiant UniFi, `__creer__` ou `__aucun__`), réservée aux administrateurs ; le compte est relu sur la console avant d'être accepté.
+- **Alerte « À relier »** : quand un compte UniFi ressemble à une personne sans compte qui marche, une notification aux administrateurs, une seule fois par couple personne / compte.
+- **Créer un compte** (réglages : « Créer un compte UniFi », ou carte Admin : « Créer son compte ») : il faut d'abord l'adresse e-mail de la personne dans « Adresses e-mail pour UniFi » (sans adresse, rien n'est créé et c'est dit). Au tour suivant (moins d'une minute), Home Assistant crée le compte UniFi (prénom et nom de la personne, ou ceux de « Noms dans UniFi » ; ID employé `ha-<personne>` ; date d'arrivée) et UniFi envoie l'invitation par e-mail. La personne accepte l'invitation, puis tape son code une fois sur un écran d'ici : la règle « HA · … » et le code sont alors posés. Le capteur de diagnostic et la carte montrent l'état (compte créé, invitation envoyée, en attente du code). Un refus de UniFi n'est pas réessayé en boucle (nouvel essai après un changement de réglage) ; un code refusé parce que « déjà utilisé » (resté sur une fiche supprimée dans UniFi) est signalé aux administrateurs.
+- Changer de compte retire le code et les droits « HA · » de l'ancien compte ; la personne retape son code une fois (une fenêtre le lui propose). Les comptes UniFi ne sont jamais supprimés.
+
 ## Carte
 
 ```yaml
@@ -40,4 +48,4 @@ journal: false      # administrateurs : 30 derniers jours
 
 ## Tests
 
-`tests/test_pin.py` (fonctions pures), `tests/bench_code_pin.py` (77 contrôles sur deux Home Assistant réels reliés par Remote Home Assistant), `tests/card_test.py` (32 contrôles dans Chromium : tablette, téléphone, administrateur).
+`tests/test_pin.py` et `tests/test_comptes.py` (fonctions pures), `tests/test_ha_comptes.py` (comptes UniFi à relier dans Home Assistant, console simulée : `tests/lancer.sh`), `tests/card_comptes_test.py` (carte des comptes dans Chromium), `tests/bench_code_pin.py` (77 contrôles sur deux Home Assistant réels reliés par Remote Home Assistant), `tests/card_test.py` (32 contrôles dans Chromium : tablette, téléphone, administrateur).
