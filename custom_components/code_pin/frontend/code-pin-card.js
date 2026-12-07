@@ -1,8 +1,11 @@
 /* Codes d'accès — carte « custom:code-pin-card ».
  * Actions protégées par un code personnel ; sur une tablette murale on choisit sa personne puis on tape son code.
  * Options : entities (liste), title, mon_code (true), gestion (false, administrateurs), journal (false, administrateurs).
+ * Clavier UniFi Access (si réglé) : « Mon code » montre l'état du code au clavier du portail, et une fenêtre
+ * s'ouvre d'elle-même sur le téléphone ou le PC de la personne quand son code doit être retapé (ou changé) pour le
+ * clavier. Jamais sur une tablette murale. « Plus tard » : elle revient le lendemain.
  */
-const VERSION = "1.0.2";
+const VERSION = "1.3.1";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const IDLE_MS = 30000;
 
@@ -95,6 +98,7 @@ h2 { margin: 0 0 4px; font-size: 1.15em; font-weight: 500; }
 .msg.o { color: var(--success-color, #2e7d32); }
 .pied { display:flex; justify-content: space-between; margin-top: 12px; }
 .pied button { font: inherit; background:none; border:none; color: var(--primary-color, #03a9f4); cursor:pointer; padding: 8px; }
+.intro { margin: 0 0 12px; font-size: .95em; line-height: 1.35; }
 .fait { text-align:center; font-size: 3em; color: var(--success-color, #2e7d32); margin: 20px 0; }
 `;
 
@@ -123,8 +127,10 @@ class CodePinModal {
 
   close() {
     clearTimeout(this._idle);
-    if (this.flow) this.flow.buffer = "";
+    const f = this.flow;
+    if (f) f.buffer = "";
     this.flow = null;
+    if (f && f.onClose) { try { f.onClose(f.step === "fait" && f.reussi !== false); } catch (e) { /* rien */ } }
     document.removeEventListener("keydown", this._key, true);
     this.host.remove();
     this.card._focusBack();
@@ -132,6 +138,7 @@ class CodePinModal {
 
   _touch() {
     clearTimeout(this._idle);
+    if (this.flow && this.flow.sansDelai) return;
     this._idle = setTimeout(() => this.close(), IDLE_MS);
   }
 
@@ -177,7 +184,8 @@ class CodePinModal {
     this.flow.step = "fait"; this.flow.msg = text; this.flow.msgKind = "o"; this.flow.busy = false;
     this._render();
     clearTimeout(this._idle);
-    this._idle = setTimeout(() => this.close(), 1400);
+    // le temps de lire : plus long pour un message de clavier (6 s au plus)
+    this._idle = setTimeout(() => this.close(), Math.min(6000, Math.max(1400, String(text || "").length * 40)));
   }
 
   _render() {
@@ -207,9 +215,10 @@ class CodePinModal {
       <div class="fond" part="fond"><div class="boite" role="dialog" aria-modal="true" aria-labelledby="t">
         <h2 id="t">${esc(f.title)}</h2>
         <div class="sous">${esc(this._subtitle())}</div>
+        ${f.intro && f.step !== "fait" ? `<p class="intro">${esc(f.intro)}</p>` : ""}
         <p class="msg ${f.msgKind}" role="status" aria-live="assertive">${esc(f.msg || "")}</p>
         ${body}
-        <div class="pied">${f.step !== "fait" ? `<button data-k="annuler">Annuler</button>` : "<span></span>"}
+        <div class="pied">${f.step !== "fait" ? `<button data-k="annuler">${esc(f.annuler || "Annuler")}</button>` : "<span></span>"}
           ${f.step === "code" && f.canChangePerson ? `<button data-k="changer">Changer de personne</button>` : ""}</div>
       </div></div>`;
     const R = this.root;
@@ -229,7 +238,7 @@ class CodePinModal {
     const f = this.flow;
     const info = this.card.info;
     if (f.step === "personne") return "Qui êtes-vous ?";
-    if (f.step === "fait") return f.msg || "";
+    if (f.step === "fait") return "C'est fait";
     const p = info.personnes.find((x) => x.cle === f.personne);
     const who = p ? `${p.nom} — ` : "";
     return who + ({ code: "votre code", ancien: "code actuel", nouveau: `nouveau code (${info.pin_min} à ${info.pin_max} chiffres)`,
@@ -261,10 +270,13 @@ class CodePinCard extends HTMLElement {
 
   connectedCallback() {
     this._timer = setInterval(() => this._load(), 60000);
+    this._maj = () => this._load();
+    window.addEventListener("code-pin-maj", this._maj);  // code enregistré depuis la fenêtre d'invitation
   }
 
   disconnectedCallback() {
     clearInterval(this._timer);
+    window.removeEventListener("code-pin-maj", this._maj);
     this.modal?.close();
   }
 
@@ -346,13 +358,34 @@ class CodePinCard extends HTMLElement {
     let inner;
     if (m.type === "personne") {
       inner = `<div class="ligne"><div class="nom"><b>${esc(m.nom)}</b><small class="${m.a_un_code ? "ok" : "warn"}">${m.a_un_code ? "code défini" : "pas encore de code"}</small></div>
-        <div class="btns"><button class="b p" data-g="mon_code">${m.a_un_code ? "Changer mon code" : "Définir mon code"}</button></div></div>`;
+        <div class="btns"><button class="b p" data-g="mon_code">${m.a_un_code ? "Changer mon code" : "Définir mon code"}</button></div></div>${this._clavierHtml(m)}`;
     } else if (m.type === "tablette") {
       inner = `<p class="note">Tablette « ${esc(m.appareil)} » : chacun choisit sa photo puis tape son code. Pour créer ou changer son code, utiliser son propre téléphone.</p>`;
     } else {
       inner = `<p class="note">Ce compte n'est relié à aucune personne : les actions protégées sont impossibles ici.</p>`;
     }
     return `<div class="sec"><h3>Mon code</h3>${inner}</div>`;
+  }
+
+  _clavierHtml(m) {
+    const c = m.clavier;
+    if (!c || !m.a_un_code) return "";
+    const CL = { actif: "ok", a_faire: "warn", refuse: "err", erreur: "warn", inactif: "", sans_code: "warn" };
+    const TXT = { actif: "actif", a_faire: "à activer", refuse: "refusé", erreur: "en attente", inactif: "pas de clavier", sans_code: "pas encore de code" };
+    const lieux = (c.lieux && c.lieux.length) ? c.lieux : [{ lieu: c.lieu || "Portail", etat: c.etat, ici: true }];
+    const aFaire = lieux.filter((x) => ["a_faire", "erreur"].includes(x.etat));
+    const bouton = aFaire.length
+      ? `<div class="btns"><button class="b p" data-g="clavier">Enregistrer au clavier</button></div>` : "";
+    const ici = lieux.find((x) => x.ici);
+    const aide = aFaire.length
+      ? `Tapez votre code une fois ici pour que ${aFaire.length > 1 ? "les claviers l'enregistrent" : "le clavier l'enregistre"} (rien ne s'ouvre).`
+      : (ici && ici.etat === "actif") ? `Ce code sert aussi ${lieux.length > 1 ? "aux claviers" : "au clavier"}${c.horaires ? ", pendant vos horaires" : ""}.`
+        : (c.message || "");
+    const etats = lieux.filter((x) => x.etat !== "autre").map((x) =>
+      `<small class="${CL[x.etat] ?? ""}">${esc(guill(x.lieu))} : ${esc(TXT[x.etat] || x.etat)}</small>`).join(" · ");
+    const titre = lieux.length > 1 ? "Claviers" : `Clavier ${esc(guill(lieux[0].lieu))}`;
+    return `<div class="ligne"><div class="nom"><b>${titre}</b>${lieux.length > 1 ? `<br>${etats}` : `<small class="${CL[lieux[0].etat] ?? ""}">${esc(TXT[lieux[0].etat] || c.libelle)}</small>`}
+      ${aide ? `<br><small>${esc(aide)}</small>` : ""}${ici && ici.etat === "refuse" && c.message ? `<br><small>${esc(c.message)}</small>` : ""}</div>${bouton}</div>`;
   }
 
   _gestionHtml(info) {
@@ -401,6 +434,11 @@ class CodePinCard extends HTMLElement {
   _startGestion(what, cle) {
     const m = this.info.moi;
     if (what === "synchro") { this._sync(); return; }
+    if (what === "clavier") {
+      this._modal().open({ kind: "clavier", title: titreClavier(m.clavier), step: "code", personne: m.cle,
+        intro: RAPPEL_TEXTES.retaper });
+      return;
+    }
     if (what === "mon_code") {
       this._modal().open({ kind: "mon_code", title: m.a_un_code ? "Changer mon code" : "Définir mon code",
         step: m.a_un_code ? "ancien" : "nouveau", personne: m.cle });
@@ -421,6 +459,18 @@ class CodePinCard extends HTMLElement {
   async _step(f, val) {
     const M = this.modal;
     if (f.kind === "action") { await this._exec(f, val); return; }
+    if (f.kind === "clavier") {
+      f.busy = true; M._render();
+      const r = await this._call({ type: "code_pin/clavier_activer", code: val });
+      if (r.ok) {
+        const res = resultatsClavier(r);
+        f.reussi = res.length > 0 && res.every((x) => ["actif", "en_cours"].includes(x.etat));
+        M.done(f.reussi ? `${texteResultats(res)} Rien ne s'est ouvert : tapez ce code sur le clavier, devant la porte.`
+          : texteResultats(res));
+        this._load();
+      } else M.error(this._errText(r));
+      return;
+    }
     if (f.step === "ancien") { f.ancien = val; f.step = "nouveau"; M._render(); return; }
     if (f.step === "code_admin") {
       f.code_admin = val;
@@ -440,7 +490,12 @@ class CodePinCard extends HTMLElement {
       if (f.kind === "definir") { msg.personne = f.cible; msg.code_admin = f.code_admin; }
       const r = await this._call(msg);
       f.nouveau = ""; f.ancien = ""; f.code_admin = "";
-      if (r.ok) { M.done("Code enregistré"); this._load(); return; }
+      if (r.ok) {
+        const res = resultatsClavier(r);
+        if (res.length) f.reussi = res.every((x) => ["actif", "en_cours", "inactif"].includes(x.etat));
+        M.done(res.length ? `Code enregistré. ${texteResultats(res)}` : "Code enregistré");
+        this._load(); return;
+      }
       // code faux (ancien / administrateur) : on reprend depuis le début
       f.step = f.kind === "mon_code" ? (this.info.moi.a_un_code ? "ancien" : "nouveau") : "code_admin";
       if (f.kind === "definir") f.personne = this.info.moi.cle;
@@ -479,4 +534,107 @@ if (!customElements.get("code-pin-card")) {
   window.customCards = window.customCards || [];
   window.customCards.push({ type: "code-pin-card", name: "Codes d'accès", description: "Actions protégées par un code personnel" });
   console.info(`%c code-pin-card ${VERSION} `, "background:#c62828;color:#fff;border-radius:3px");
+}
+
+// ───────── résultats des claviers (ce site et les autres) ─────────
+const TXT_CLAVIER = { actif: "enregistré", en_cours: "en cours d'envoi", refuse: "refusé", erreur: "pas joignable pour l'instant",
+  inactif: "pas de droit à ce clavier", code_different: "pas encore à jour, il sera demandé une fois", inconnu: "personne inconnue là-bas",
+  a_faire: "à faire", absent: "pas de clavier" };
+function resultatsClavier(r) {
+  const out = [];
+  if (r.clavier) out.push({ lieu: r.clavier.lieu || "Portail", etat: r.clavier.etat, message: r.clavier.message || "" });
+  for (const a of (r.autres_claviers || [])) out.push({ lieu: a.lieu || a.site || "Autre site", etat: a.etat, message: a.message || "" });
+  return out.filter((x) => x.etat !== "absent");
+}
+const guill = (l) => `« ${l} »`;
+const listeLieux = (l) => l.length > 1 ? `${l.slice(0, -1).map(guill).join(", ")} et ${guill(l[l.length - 1])}` : guill(l[0]);
+function texteResultats(res) {
+  const ok = res.filter((x) => x.etat === "actif").map((x) => x.lieu);
+  const out = ok.length ? [`Code enregistré ${ok.length > 1 ? "aux claviers" : "au clavier"} ${listeLieux(ok)}.`] : [];
+  for (const x of res.filter((y) => y.etat !== "actif")) {
+    out.push(`Clavier ${guill(x.lieu)} : ${TXT_CLAVIER[x.etat] || x.etat}${["refuse", "erreur"].includes(x.etat) && x.message ? ` (${x.message})` : ""}.`);
+  }
+  return out.join(" ");
+}
+function titreClavier(c) {
+  const l = ((c && c.lieux) || []).filter((x) => ["a_faire", "erreur"].includes(x.etat)).map((x) => x.lieu);
+  if (l.length > 1) return "Enregistrer votre code aux claviers";
+  const lieu = l[0] || (c && c.lieu);
+  return lieu ? `Enregistrer votre code au clavier ${guill(lieu)}` : "Enregistrer votre code au clavier";
+}
+
+// ───────── invitation au clavier du portail ─────────
+// Une seule par page : vérifie à l'ouverture, puis au retour sur l'appli (au plus toutes les 30 min).
+const RAPPEL_REPORT_MS = 24 * 3600 * 1000;
+const RAPPEL_ECART_MS = 30 * 60 * 1000;
+const RAPPEL_TEXTES = {
+  retaper: (c) => {
+    const l = ((c && c.lieux) || []).filter((x) => x.etat === "a_faire").map((x) => x.lieu);
+    const qui = l.length > 1 ? `Les claviers ${listeLieux(l)} ne connaissent` : `Le clavier ${l[0] ? guill(l[0]) : "du portail"} ne connaît`;
+    return `${qui} pas encore votre code. Tapez-le une fois ici pour ${l.length > 1 ? "qu'ils l'enregistrent" : "qu'il l'enregistre"}. `
+      + "Rien ne s'ouvre maintenant : ensuite, vous taperez ce code sur le clavier, devant la porte.";
+  },
+};
+
+const rappelCle = (uid) => `code_pin.rappel_clavier.${uid}`;
+const lireReport = (uid) => { try { return Number(localStorage.getItem(rappelCle(uid)) || 0); } catch (e) { return 0; } };
+const noterReport = (uid, t) => { try { localStorage.setItem(rappelCle(uid), String(t)); } catch (e) { /* navigation privée */ } };
+
+async function attendreHass(maxMs = 120000) {
+  const debut = Date.now();
+  while (Date.now() - debut < maxMs) {
+    const h = document.querySelector("home-assistant")?.hass;
+    if (h && h.user && h.connection) return h;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return null;
+}
+
+const codePinRappel = {
+  ouvert: false,
+  derniere: 0,
+  async verifier(force = false) {
+    if (this.ouvert || document.hidden) return;
+    const maint = Date.now();
+    if (!force && maint - this.derniere < RAPPEL_ECART_MS) return;
+    this.derniere = maint;
+    const hass = await attendreHass();
+    if (!hass || this.ouvert) return;
+    const uid = hass.user.id;
+    if (lireReport(uid) > Date.now()) return;
+    let info;
+    try { info = await hass.callWS({ type: "code_pin/info", entites: [] }); } catch (e) { return; }
+    const m = info && info.moi;
+    const quoi = m && m.type === "personne" && m.a_un_code && m.clavier && m.clavier.rappel;
+    if (!quoi || this.ouvert || lireReport(uid) > Date.now()) return;
+    this.ouvrir(hass, info, quoi);
+  },
+  ouvrir(hass, info, quoi) {
+    const card = document.createElement("code-pin-card");
+    card.setConfig({ mon_code: true, entities: [] });
+    card._hass = hass;
+    card.info = info;
+    const m = info.moi;
+    const fin = (reussi) => {
+      this.ouvert = false;
+      if (!reussi) noterReport(hass.user.id, Date.now() + RAPPEL_REPORT_MS);
+      window.dispatchEvent(new Event("code-pin-maj"));
+    };
+    this.ouvert = true;
+    const commun = { personne: m.cle, annuler: "Plus tard", sansDelai: true, onClose: fin };
+    if (quoi === "changer") {
+      card._modal().open({ ...commun, kind: "mon_code", title: `Clavier ${m.clavier.lieu ? guill(m.clavier.lieu) : "du portail"} : changer de code`, step: "ancien",
+        intro: `${m.clavier.message || "Votre code ne peut pas servir à ce clavier."} `
+          + "Le nouveau code servira partout (écrans et clavier). Rien ne s'ouvre maintenant." });
+    } else {
+      card._modal().open({ ...commun, kind: "clavier", title: titreClavier(m.clavier), step: "code",
+        intro: RAPPEL_TEXTES.retaper(m.clavier) });
+    }
+  },
+};
+
+if (!window.__codePinRappel) {
+  window.__codePinRappel = codePinRappel;
+  setTimeout(() => codePinRappel.verifier(true), 4000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) codePinRappel.verifier(); });
 }

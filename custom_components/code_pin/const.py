@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "code_pin"
-VERSION = "1.1.0"
+VERSION = "1.4.2"
 
 CARD_URL = f"/{DOMAIN}/code-pin-card.js"
 STORE_CODES = f"{DOMAIN}.codes"
@@ -21,6 +21,14 @@ CONF_ALIASES = "alias_personnes"        # « basilik=richard » : même personne
 CONF_PEER_URL = "pair_url"              # autre Home Assistant (sinon : liaisons Remote Home Assistant)
 CONF_PEER_TOKEN = "pair_jeton"
 CONF_ALARM_CODES = "codes_alarme"       # « alarm_control_panel.x=1234 » : code passé à la centrale
+# clavier UniFi Access (facultatif)
+CONF_UA_HOTE = "unifi_hote"             # adresse de la console (port 12445 par défaut)
+CONF_UA_CLE = "unifi_cle"               # clé de l'API UniFi Access (jamais réaffichée)
+CONF_UA_SSL = "unifi_verifier_ssl"
+CONF_UA_PORTES = "unifi_portes"         # identifiants des portes du clavier
+CONF_UA_ALIAS = "unifi_alias"           # « richard=Richard Carlier » : nom du compte dans UniFi
+CONF_UA_LIEU = "unifi_lieu"             # nom du clavier sur ce site (« Portail », « Sellerie »)
+CONF_UA_EMAILS = "unifi_emails"         # « julie=julie@… » : adresse du compte UniFi (création + invitation)
 
 MODE_OBSERVATION = "observation"
 MODE_BLOCAGE = "blocage"
@@ -54,3 +62,6 @@ VISITOR_PROVIDER = "code_pin_visiteurs"
 VISITOR_KEY = "visiteur"
 API_SYNC = "/api/code_pin/sync"
 API_EXEC = "/api/code_pin/executer"
+API_CLAVIER = "/api/code_pin/clavier"   # code tapé sur un autre site, posé sur le clavier de celui-ci
+CLAVIER_REFUS_MAX = 10                  # codes différents reçus d'un même compte de liaison en 1 h : refus
+CLAVIER_REFUS_FENETRE = 3600

@@ -14,7 +14,7 @@
     "step": {
       "init": {
         "title": "Codes d'accès",
-        "description": "Les codes sont personnels et stockés chiffrés. Ils sont partagés automatiquement avec l'autre Home Assistant relié par Remote Home Assistant (ou celui indiqué plus bas).",
+        "description": "Les codes sont personnels et stockés hachés (jamais en clair). Ils sont partagés automatiquement avec l'autre Home Assistant relié par Remote Home Assistant (ou celui indiqué plus bas).",
         "data": {
           "mode": "Mode",
           "label": "Étiquette des entités protégées",
@@ -25,7 +25,13 @@
           "codes_alarme": "Codes des centrales d'alarme",
           "pair_url": "Autre Home Assistant : adresse",
           "pair_jeton": "Autre Home Assistant : jeton d'un administrateur",
-          "comptes_liaison": "Comptes de liaison avec l'autre Home Assistant"
+          "comptes_liaison": "Comptes de liaison avec l'autre Home Assistant",
+          "unifi_hote": "Clavier UniFi Access : adresse de la console",
+          "unifi_cle": "Clavier UniFi Access : clé de l'API",
+          "unifi_verifier_ssl": "Vérifier le certificat de la console",
+          "unifi_alias": "Noms dans UniFi",
+          "unifi_lieu": "Nom du clavier sur ce site",
+          "unifi_emails": "Adresses e-mail pour UniFi"
         },
         "data_description": {
           "mode": "Observation : on prévient seulement. Blocage : une commande faite sans code sur une entité protégée est annulée (porte refermée, interrupteur remis…) et signalée.",
@@ -33,17 +39,38 @@
           "motif_tablette": "Sur ces comptes, on choisit d'abord sa personne puis on tape son code (ex. « TabDomo » pour « TabDomo Salon »).",
           "comptes_exemptes": "Ex. compte d'une intégration vocale. Les automatisations ne sont jamais contrôlées.",
           "notifier": "Ex. script.notifier (niveau admin) ou notify.mobile_app_xxx. Vide : notification dans Home Assistant.",
-          "alias_personnes": "Une ligne par personne : personne_ici=personne_la_bas, ex. basilik=richard. Sans ligne, le nom de l'entité personne est utilisé.",
+          "alias_personnes": "Une ligne par personne : personne_ici=personne_la_bas, ex. basilik=richard (identifiants en minuscules). Pour un nom dans UniFi (« Richard Carlier »), c'est le champ « Noms dans UniFi ».",
           "codes_alarme": "Une ligne par centrale qui demande un code : alarm_control_panel.xxx=1234. Visible des administrateurs.",
           "pair_url": "Vide : liaisons Remote Home Assistant utilisées automatiquement. Ex. http://10.10.1.108:8123",
           "pair_jeton": "Jeton longue durée d'un compte administrateur ou de liaison de l'autre Home Assistant.",
-          "comptes_liaison": "Compte du jeton utilisé par l'autre Home Assistant (Remote Home Assistant) : il peut synchroniser les codes et commander les entités protégées après vérification du code là-bas. Par défaut : comptes dont le nom contient « Liaison »."
+          "comptes_liaison": "Compte du jeton utilisé par l'autre Home Assistant (Remote Home Assistant) : il peut synchroniser les codes et commander les entités protégées après vérification du code là-bas. Par défaut : comptes dont le nom contient « Liaison ».",
+          "unifi_hote": "Facultatif. Le code est posé sur le compte UniFi Access de la personne (clavier de ce site) ; un code tapé sur un autre site relié est aussi posé ici. Ex. 10.10.1.1 (port 12445). Vide : clavier coupé (les codes déjà posés restent dans UniFi : les retirer depuis UniFi).",
+          "unifi_cle": "Clé créée dans UniFi Access › Paramètres › Général › API (droits : utilisateurs, politiques d'accès, portes). Jamais réaffichée : laisser vide pour garder la clé enregistrée (enregistrée : {cle_enregistree}).",
+          "unifi_verifier_ssl": "La console a en général un certificat auto-signé : laisser décoché sur le réseau local.",
+          "unifi_alias": "Seulement si le nom diffère : une ligne par personne, personne=Nom dans UniFi, ex. richard=Richard Carlier (l'identifiant d'ici ou celui de l'autre Home Assistant). Sans ligne : même nom, sinon un compte UniFi est créé (avec l'adresse du champ « Adresses e-mail pour UniFi »).",
+          "unifi_lieu": "Affiché aux personnes et dans les noms des objets UniFi, ex. Portail, Sellerie.",
+          "unifi_emails": "Une ligne par personne : personne=adresse, ex. julie=julie@exemple.fr (identifiant de la personne, ou son nom pour un compte sans fiche Personne, ex. aide_menagere=…). Exigée pour qu'un compte UniFi soit créé : le compte est créé avec cette adresse et une invitation UniFi y est envoyée (la personne l'accepte une fois). Les comptes déjà existants dans UniFi ne sont jamais modifiés."
+        }
+      },
+      "portes": {
+        "title": "Clavier UniFi Access",
+        "description": "Clé acceptée par la console. Choisir la ou les portes qu'ouvre le code personnel (ex. le portail).",
+        "data": {
+          "unifi_portes": "Portes"
         }
       }
     },
     "error": {
       "url": "Adresse attendue du type http://…:8123",
-      "pair_incomplet": "Indiquer l'adresse et le jeton, ou aucun des deux."
+      "pair_incomplet": "Indiquer l'adresse et le jeton, ou aucun des deux.",
+      "cle_manquante": "Indiquer la clé de l'API UniFi Access.",
+      "porte_manquante": "Choisir au moins une porte.",
+      "ua_injoignable": "Console UniFi Access injoignable (adresse, port 12445, certificat).",
+      "ua_droits": "Clé refusée, ou sans les droits nécessaires (utilisateurs, politiques d'accès, portes).",
+      "ua_refus": "La console a refusé la demande : vérifier la version d'UniFi Access et les droits de la clé.",
+      "ua_sans_porte": "Aucune porte sur cette console.",
+      "alias_personne": "Ceci ressemble à un nom UniFi : le mettre dans « Noms dans UniFi ». Ici : personne_ici=personne_la_bas (identifiants en minuscules).",
+      "email_invalide": "Une ligne par personne : personne=adresse e-mail valide."
     }
   }
 }

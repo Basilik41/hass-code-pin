@@ -24,8 +24,11 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.target import TargetSelection, async_extract_referenced_entity_ids
 
 from .const import (
+    API_CLAVIER,
     API_EXEC,
     API_SYNC,
+    CLAVIER_REFUS_FENETRE,
+    CLAVIER_REFUS_MAX,
     CONF_ALARM_CODES,
     CONF_ALIASES,
     CONF_EXEMPT,
@@ -36,6 +39,13 @@ from .const import (
     CONF_PEER_TOKEN,
     CONF_PEER_URL,
     CONF_TABLET,
+    CONF_UA_ALIAS,
+    CONF_UA_EMAILS,
+    CONF_UA_CLE,
+    CONF_UA_HOTE,
+    CONF_UA_LIEU,
+    CONF_UA_PORTES,
+    CONF_UA_SSL,
     DEFAULT_LABEL,
     DEFAULT_LABEL_NAME,
     DEFAULT_LINK_NAME,
@@ -77,8 +87,12 @@ from .pin import (
     verb,
 )
 
+from .unifi_access import DROITS_PROVIDER, Clavier
+
 _LOGGER = logging.getLogger(__name__)
 REMOTE = "remote_homeassistant"
+ATTENTE_DIFFUSION = 12   # s : réponse des claviers des autres sites attendue au plus (ensuite en arrière-plan)
+COMPTE = "compte_"   # code d'un compte sans fiche Personne : clavier du portail seulement
 
 
 class CodeError(HomeAssistantError):
@@ -146,6 +160,21 @@ class CodePin:
         self.sync_status: dict[str, dict] = {}
         self._sync_lock = asyncio.Lock()
         self._sync_again = False
+        self.clavier: Clavier | None = None
+        if o.get(CONF_UA_HOTE) and o.get(CONF_UA_CLE) and o.get(CONF_UA_PORTES):
+            alias = {slug(k.removeprefix("person.")): v for k, v in parse_pairs(o.get(CONF_UA_ALIAS)).items()}
+            self.clavier = Clavier(hass, self, o[CONF_UA_HOTE], o[CONF_UA_CLE], bool(o.get(CONF_UA_SSL, False)),
+                                   list(o.get(CONF_UA_PORTES) or []), alias, o.get(CONF_UA_LIEU) or "",
+                                   {slug(k.removeprefix("person.")): v.strip()
+                                    for k, v in parse_pairs(o.get(CONF_UA_EMAILS)).items()})
+        # claviers des autres Home Assistant (appris à chaque synchronisation) : nom de la liaison →
+        # {lieu, a_poser: [clés dont le code y manque], actifs: [clés], t}
+        self.claviers_pairs: dict[str, dict[str, Any]] = {}
+        self._refus_pairs: dict[str, deque[float]] = {}
+        self._claviers_vus: dict[str, Any] = {}   # instance d'un autre site → son clavier, reçu dans sa synchro
+        self._clavier_annule = None
+        self._clavier_echeance = 0.0
+        self._comptes: list[dict[str, Any]] = []
 
     # ───────── démarrage ─────────
     async def async_start(self) -> None:
@@ -166,8 +195,19 @@ class CodePin:
             async_track_time_interval(self.hass, self._periodic, timedelta(seconds=SYNC_INTERVAL)),
         ]
         self.entry.async_create_background_task(self.hass, self._sync_soon(10), f"{self.entry.domain} sync")
+        if self.clavier is not None:
+            await self.clavier.charger()
+            await self._maj_comptes()
+            prov = self.hass.data.get(DROITS_PROVIDER)
+            evt = getattr(prov, "evenement", None) or "roles_acces_changement"
+            for e in (evt, "user_added", "user_updated", "user_removed"):  # rôle changé, compte désactivé ou supprimé
+                self._unsubs.append(self.hass.bus.async_listen(e, self._sur_changement_droits))
+            self.clavier_bientot(30)
 
     async def async_stop(self) -> None:
+        if self._clavier_annule is not None:
+            self._clavier_annule()
+            self._clavier_annule = None
         for u in self._unsubs:
             u()
         self._unsubs.clear()
@@ -220,7 +260,27 @@ class CodePin:
             key = self.aliases.get(obj, slug(obj))
             out.append({"key": key, "entity_id": st.entity_id, "nom": st.name,
                         "photo": st.attributes.get("entity_picture"), "user_id": st.attributes.get("user_id")})
+        lies = {p["user_id"] for p in out if p["user_id"]}
+        out += [c for c in self._comptes if c["user_id"] not in lies]
         return sorted(out, key=lambda p: p["nom"].lower())
+
+    async def _maj_comptes(self) -> None:
+        """Comptes sans fiche Personne qui ont droit au clavier (ex. intervenants) : un code pour le clavier seul."""
+        prov = self.hass.data.get(DROITS_PROVIDER)
+        out = []
+        if self.clavier is not None and prov is not None:
+            for u in await self.hass.auth.async_get_users():
+                if (u.system_generated or not u.is_active or u.id in self.link_users or u.id in self.exempt
+                        or is_tablet(u.name, self.tablet_motif)):
+                    continue
+                try:
+                    ok = bool((prov.droit_clavier(u.id, u.is_admin) or {}).get("autorise"))
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if ok:
+                    out.append({"key": f"{COMPTE}{u.id[:12]}", "entity_id": None, "nom": u.name or "Compte",
+                                "photo": None, "user_id": u.id, "compte": True})
+        self._comptes = out
 
     def person(self, key: str) -> dict[str, Any] | None:
         return next((p for p in self.persons() if p["key"] == key), None)
@@ -249,7 +309,7 @@ class CodePin:
         return max(0.0, float((self.codes.get(key) or {}).get("verrou") or 0) - time.time())
 
     # ───────── vérification d'un code ─────────
-    async def verify(self, user: User | None, who: Who, key: str | None, pin: str) -> Who:
+    async def verify(self, user: User | None, who: Who, key: str | None, pin: str, apprendre: bool = True) -> Who:
         """Vérifie le code de la personne qui agit. Sur une tablette, la personne est choisie (key)."""
         now = time.time()
         dev = user.id if user else "?"
@@ -260,7 +320,7 @@ class CodePin:
             return await self._verify_visitor(user, who, pin, dev, now)
         if who.kind == "tablette":
             p = self.person(key or "")
-            if p is None:
+            if p is None or p.get("compte"):
                 raise CodeError("personne", "Choisir une personne.")
             who = Who("tablette", p["key"], p["nom"], who.device, who.user_id)
         elif who.kind != "personne":
@@ -278,6 +338,14 @@ class CodePin:
             if ok:
                 self._fail.pop(key, None)
                 self._dev_fail.pop(dev, None)
+                if apprendre and self.clavier is not None and self.clavier.a_poser(key):
+                    # code tapé ici et juste : le clavier l'apprend (le code en clair ne sort pas de cet appel)
+                    self.entry.async_create_background_task(self.hass, self.clavier.poser(key, pin),
+                                                            "code_pin clavier")
+                if apprendre and self.pairs_a_poser(key):
+                    # … et les claviers des autres sites qui ne le connaissent pas encore
+                    self.entry.async_create_background_task(self.hass, self.transmettre(key, pin),
+                                                            "code_pin clavier des autres sites")
                 return who
             n, level = self._fail.get(key, (0, 0))
             n, level, until = after_failure(n, level, now)
@@ -410,6 +478,8 @@ class CodePin:
         who = self.identify(user)
         if action_needs_code(domain, action, st.state if st else None):
             who = await self.verify(user, who, key, pin or "")
+            if (who.key or "").startswith(COMPTE):
+                raise CodeError("compte", "Ce code ne sert qu'au clavier du portail.")
             if who.kind == "visiteur":
                 try:
                     self._visitor_allowed(who, entity_id)
@@ -526,7 +596,7 @@ class CodePin:
 
     # ───────── gestion des codes ─────────
     async def set_code(self, user: User, new: str, old: str | None = None, target: str | None = None,
-                       admin_pin: str | None = None) -> None:
+                       admin_pin: str | None = None) -> dict[str, Any]:
         who = self.identify(user)
         if target and target != who.key:
             if not user.is_admin:
@@ -541,7 +611,7 @@ class CodePin:
                 raise CodeError("compte", "Définir son code depuis son propre compte (pas depuis une tablette).")
             key, label = who.key or "", who.name
             if has_code(self.codes.get(key)):
-                await self.verify(user, who, None, old or "")
+                await self.verify(user, who, None, old or "", apprendre=False)
         problem = pin_problem(new)
         if problem:
             raise CodeError(problem, {"chiffres": "Le code ne doit contenir que des chiffres.",
@@ -554,7 +624,35 @@ class CodePin:
         await self._save_codes()
         self._log(None, "code", who, "ok", f"code de {label} " + ("défini par un administrateur" if key != who.key
                                                                       else "défini"))
-        self._sync_later()
+        out: dict[str, Any] = {}
+        if self.clavier is not None:
+            res = await self.clavier.poser(key, new)
+            if res["etat"] in ("actif", "refuse"):
+                self._log(None, "clavier", who, "ok" if res["etat"] == "actif" else "refuse",
+                          f"clavier {self.clavier.lieu} pour {label} : {res['libelle']}")
+            out["clavier"] = res
+        # les autres sites reçoivent d'abord l'empreinte du nouveau code, puis leurs claviers le code lui-même
+        autres = await self._diffuser(key, new, synchroniser=True)
+        if autres:
+            out["autres_claviers"] = autres
+        return out
+
+    async def _diffuser(self, key: str, pin: str, synchroniser: bool) -> list[dict[str, Any]]:
+        """Claviers des autres sites, en attendant la réponse au plus ATTENTE_DIFFUSION s (puis en arrière-plan)."""
+        async def _go() -> list[dict[str, Any]]:
+            if synchroniser:
+                await self.sync_all(attendre=True)
+            return await self.transmettre(key, pin)
+        task = self.entry.async_create_background_task(self.hass, _go(), "code_pin claviers des autres sites")
+        done, _ = await asyncio.wait({task}, timeout=ATTENTE_DIFFUSION)
+        if not done:
+            return [{"lieu": c.get("lieu"), "site": n, "etat": "en_cours", "libelle": "en cours", "message": ""}
+                    for n, c in self.claviers_pairs.items() if c.get("lieu")]
+        try:
+            return task.result()
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Claviers des autres sites")
+            return []
 
     async def reset_code(self, user: User, target: str, admin_pin: str | None) -> None:
         who = self.identify(user)
@@ -569,6 +667,7 @@ class CodePin:
         await self._save_codes()
         self._log(None, "code", who, "ok", f"code de {label} effacé")
         self._sync_later()
+        self.clavier_bientot()
 
     async def unlock(self, user: User, target: str, admin_pin: str | None) -> None:
         who = self.identify(user)
@@ -588,7 +687,7 @@ class CodePin:
             raise CodeError("compte", "Gestion des codes depuis son propre compte administrateur.")
         if not has_code(self.codes.get(who.key or "")):
             raise CodeError("admin_sans_code", "Définir d'abord votre propre code.")
-        await self.verify(user, who, None, admin_pin or "")
+        await self.verify(user, who, None, admin_pin or "", apprendre=False)
 
     async def _save_codes(self) -> None:
         await self._codes_store.async_save({"personnes": self.codes, "comptes_pairs": sorted(self.peer_users)})
@@ -707,16 +806,30 @@ class CodePin:
             self.peer_users.add(user.id)
             self.hass.async_create_task(self._save_codes())
 
-    async def sync_from_peer(self, user: User, theirs: dict) -> dict:
+    async def sync_from_peer(self, user: User, theirs: dict, instance: str | None = None,
+                             clavier: Any = None) -> dict:
         self._learn_peer(user)
+        if instance and instance != self.instance_id:
+            # clavier de l'autre site changé (ou encore inconnu ici) : synchronisation dans l'autre sens bientôt
+            vu = self._claviers_vus.get(instance)
+            nouveau = clavier if isinstance(clavier, dict) else None
+            if vu != nouveau:
+                self._claviers_vus[instance] = nouveau
+                self._sync_later()
         self.codes, changed = merge_records(self.codes, theirs)
         if changed:
             await self._save_codes()
-        return {"personnes": self.codes, "instance": self.instance_id, "site": self.hass.config.location_name}
+            self.clavier_bientot()
+        return {"personnes": self.codes, "instance": self.instance_id, "site": self.hass.config.location_name,
+                "clavier": self.resume_clavier()}
 
-    async def sync_all(self) -> None:
+    async def sync_all(self, attendre: bool = False) -> None:
+        """attendre : si une synchronisation tourne déjà, attendre qu'elle soit refaite (données à jour au retour)."""
         if self._sync_lock.locked():
             self._sync_again = True
+            if attendre:
+                async with self._sync_lock:
+                    pass
             return
         async with self._sync_lock:
             while True:
@@ -724,13 +837,23 @@ class CodePin:
                 for peer in self.peers():
                     try:
                         body = await self._post(peer, API_SYNC, {"personnes": self.codes,
-                                                                 "instance": self.instance_id})
+                                                                 "instance": self.instance_id,
+                                                                 "clavier": self.resume_clavier()})
                         if body.get("instance") == self.instance_id:
                             raise CodeError("pair_soi", "La liaison pointe vers ce même Home Assistant.")
                         self.codes, changed = merge_records(self.codes, body.get("personnes") or {})
                         if changed:
                             await self._save_codes()
+                            self.clavier_bientot()
                         self.sync_status[peer.name] = {"ok": True, "t": time.time(), "site": body.get("site")}
+                        c = body.get("clavier")
+                        if isinstance(c, dict) and c.get("lieu"):
+                            self.claviers_pairs[peer.name] = {
+                                "lieu": str(c["lieu"])[:40], "t": time.time(),
+                                "a_poser": [str(k) for k in (c.get("a_poser") or [])][:200],
+                                "actifs": [str(k) for k in (c.get("actifs") or [])][:200]}
+                        else:
+                            self.claviers_pairs.pop(peer.name, None)
                     except CodeError as err:
                         self.sync_status[peer.name] = {"ok": False, "t": time.time(), "erreur": err.message}
                 if not self._sync_again:
@@ -750,4 +873,123 @@ class CodePin:
         self._throttle = {k: v for k, v in self._throttle.items() if now - v < 600}
         self._dev_lock = {k: v for k, v in self._dev_lock.items() if v > time.time()}
         await self.sync_all()
+        if self.clavier is not None:
+            await self._maj_comptes()
+            await self.clavier.reconcilier()
+
+    @callback
+    def _sur_changement_droits(self, _event: Event) -> None:
+        self.clavier_bientot()
+
+    def clavier_bientot(self, delai: float = 2.0) -> None:
+        """Clavier recalculé sous peu (changement de rôle, de compte, de code venu de l'autre Home Assistant).
+        Plusieurs demandes rapprochées : un seul calcul, à l'échéance la plus proche."""
+        if self.clavier is None:
+            return
+        echeance = time.monotonic() + delai
+        if self._clavier_annule is not None:
+            if self._clavier_echeance <= echeance:
+                return
+            self._clavier_annule()
+        self._clavier_echeance = echeance
+
+        @callback
+        def _go(_now: Any) -> None:
+            self._clavier_annule = None
+            self.entry.async_create_background_task(self.hass, self._clavier_tour(), "code_pin clavier")
+        self._clavier_annule = async_call_later(self.hass, delai, _go)
+
+    async def _clavier_tour(self) -> None:
+        await self._maj_comptes()
+        await self.clavier.reconcilier()
+
+    async def clavier_activer(self, user: User, pin: str) -> dict[str, Any]:
+        """« Activer le clavier » : la personne retape son code actuel, il est posé sur le clavier."""
+        if self.clavier is None and not any(c.get("lieu") for c in self.claviers_pairs.values()):
+            raise CodeError("clavier_absent", "Aucun clavier relié à ce Home Assistant ni aux autres sites.")
+        who = self.identify(user)
+        if who.kind != "personne":
+            raise CodeError("compte", "Depuis son propre compte (pas depuis une tablette).")
+        who = await self.verify(user, who, None, pin, apprendre=False)
+        out: dict[str, Any] = {}
+        if self.clavier is not None:
+            res = await self.clavier.poser(who.key or "", pin)
+            self._log(None, "clavier", who, "ok" if res["etat"] == "actif" else "refuse",
+                      f"clavier {self.clavier.lieu} : {res['libelle']}")
+            out["clavier"] = res
+        autres = await self._diffuser(who.key or "", pin, synchroniser=False)
+        if autres:
+            out["autres_claviers"] = autres
+        return out
+
+    # ───────── claviers des autres sites ─────────
+    def pairs_a_poser(self, key: str) -> list[str]:
+        """Liaisons dont le clavier ne connaît pas encore le code de cette personne."""
+        return [n for n, c in self.claviers_pairs.items() if key in (c.get("a_poser") or [])]
+
+    def resume_clavier(self) -> dict[str, Any] | None:
+        """Ce que les autres sites apprennent de notre clavier à chaque synchronisation (des clés, jamais un code)."""
+        if self.clavier is None:
+            return None
+        cles = [p["key"] for p in self.persons()]
+        return {"lieu": self.clavier.lieu, "a_poser": [k for k in cles if self.clavier.a_poser(k)],
+                "actifs": [k for k in cles if self.clavier.info(k)["etat"] == "actif"]}
+
+    async def transmettre(self, key: str, pin: str) -> list[dict[str, Any]]:
+        """Le code vient d'être tapé (et reconnu) ici : il part vers le clavier de chaque site qui ne le connaît
+        pas encore, par la liaison qui synchronise déjà les codes. Envoyé une fois, jamais gardé ni journalisé."""
+        out: list[dict[str, Any]] = []
+        noms = set(self.pairs_a_poser(key))
+        if not key or not noms:
+            return out
+        for peer in self.peers():
+            if peer.name not in noms:
+                continue
+            lieu = self.claviers_pairs.get(peer.name, {}).get("lieu") or peer.name
+            try:
+                body = await self._post(peer, API_CLAVIER, {"personne": key, "code": pin,
+                                                            "instance": self.instance_id,
+                                                            "site": self.hass.config.location_name})
+            except CodeError as err:
+                out.append({"lieu": lieu, "site": peer.name, "etat": "erreur", "message": err.message})
+                continue
+            etat = str(body.get("etat") or "erreur")
+            c = self.claviers_pairs.get(peer.name)
+            if c is not None and etat == "actif":
+                c["a_poser"] = [k for k in c.get("a_poser") or [] if k != key]
+                c["actifs"] = sorted({*(c.get("actifs") or []), key})
+            out.append({"lieu": str(body.get("lieu") or lieu), "site": peer.name, "etat": etat,
+                        "libelle": str(body.get("libelle") or ""), "message": str(body.get("message") or "")})
+        return out
+
+    async def clavier_from_peer(self, user: User, data: dict) -> dict[str, Any]:
+        """Code tapé sur un autre site (compte de liaison) : posé sur notre clavier s'il est bien celui de la personne.
+        Jamais gardé ; seul le résultat est rendu. Trop de codes différents d'un même compte : refus."""
+        self._learn_peer(user)
+        if data.get("instance") and data["instance"] == self.instance_id:
+            raise CodeError("pair_soi", "La liaison pointe vers ce même Home Assistant.")
+        if self.clavier is None:
+            return {"etat": "absent", "lieu": None}
+        now = time.time()
+        q = self._refus_pairs.setdefault(user.id, deque())
+        while q and q[0] < now - CLAVIER_REFUS_FENETRE:
+            q.popleft()
+        if len(q) >= CLAVIER_REFUS_MAX:
+            raise CodeError("trop_de_refus", "Trop de codes différents reçus de ce site : réessayer plus tard.")
+        key = str(data["personne"])
+        p = self.person(key)
+        rec = self.codes.get(key)
+        if p is None or not has_code(rec):
+            return {"etat": "inconnu", "lieu": self.clavier.lieu}
+        if not await self.hass.async_add_executor_job(check_pin, data["code"], rec):
+            q.append(now)
+            # empreinte pas encore reçue (code changé à l'instant là-bas) : la synchronisation suivante la donnera
+            self._sync_later()
+            return {"etat": "code_different", "lieu": self.clavier.lieu,
+                    "message": "Code pas encore connu ici : il sera demandé une fois."}
+        res = await self.clavier.poser(key, data["code"])
+        who = Who("pair", key, p["nom"], None, user.id, str(data.get("site") or "autre site")[:60])
+        self._log(None, "clavier", who, "ok" if res["etat"] == "actif" else "refuse",
+                  f"clavier {self.clavier.lieu} pour {p['nom']} (code tapé sur un autre site) : {res['libelle']}")
+        return {"etat": res["etat"], "libelle": res["libelle"], "message": res["message"], "lieu": self.clavier.lieu}
 

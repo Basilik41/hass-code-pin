@@ -17,10 +17,11 @@ from homeassistant.helpers.typing import ConfigType
 
 from . import websocket
 from .const import CARD_URL, DOMAIN, STORE_CODES, STORE_JOURNAL, STORE_VERSION
-from .http import ExecView, SyncView
+from .http import ClavierView, ExecView, SyncView
 from .manager import CodePin
 
 _LOGGER = logging.getLogger(__name__)
+PLATFORMS = ["sensor"]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 CARD_PATH = Path(__file__).parent / "frontend" / "code-pin-card.js"
 
@@ -31,6 +32,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket.async_register(hass)
     hass.http.register_view(SyncView())
     hass.http.register_view(ExecView())
+    hass.http.register_view(ClavierView())
     await hass.http.async_register_static_paths([StaticPathConfig(CARD_URL, str(CARD_PATH), True)])
     return True
 
@@ -40,11 +42,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: CodePinConfigEntry) -> b
     mgr = CodePin(hass, entry)
     await mgr.async_start()
     entry.runtime_data = mgr
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_options_changed))
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: CodePinConfigEntry) -> bool:
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     await entry.runtime_data.async_stop()
     return True
 

@@ -48,7 +48,8 @@ def _handler(admin: bool = False) -> Callable:
 
 @callback
 def async_register(hass: HomeAssistant) -> None:
-    for cmd in (ws_info, ws_executer, ws_definir, ws_effacer, ws_debloquer, ws_journal, ws_synchroniser):
+    for cmd in (ws_info, ws_executer, ws_definir, ws_effacer, ws_debloquer, ws_journal, ws_synchroniser,
+                ws_clavier_activer, ws_clavier_etats):
         websocket_api.async_register_command(hass, cmd)
 
 
@@ -63,22 +64,54 @@ async def ws_info(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg
     admin = bool(conn.user and conn.user.is_admin)
     persons = [{"cle": p["key"], "nom": p["nom"], "photo": p["photo"], "entity_id": p["entity_id"],
                 "a_un_code": has_code(m.codes.get(p["key"])), "bloque": int(m.locked_for(p["key"])),
-                "moi": p["key"] == who.key} for p in m.persons()]
+                "moi": p["key"] == who.key, "compte": bool(p.get("compte"))} for p in m.persons()]
     res = {
         "version": VERSION, "mode": m.mode, "pin_min": PIN_MIN, "pin_max": PIN_MAX,
         "moi": {"type": who.kind, "cle": who.key, "nom": who.name, "appareil": who.device, "admin": admin,
                 "a_un_code": has_code(m.codes.get(who.key or ""))},
         # sur une tablette, on ne montre que les personnes qui ont un code
-        "personnes": [p for p in persons if p["a_un_code"] or who.kind != "tablette"] + (
+        "personnes": [p for p in persons if (p["a_un_code"] and not p["compte"]) or who.kind != "tablette"] + (
             [{"cle": VISITOR_KEY, "nom": "Visiteur", "photo": None, "entity_id": None, "a_un_code": True,
               "bloque": int(m.locked_for(VISITOR_KEY)), "moi": False, "visiteur": True}]
             if who.kind == "tablette" and m.visitor_codes() else []),
         "entites": {e: m.describe(e) for e in msg["entites"]},
     }
+    if who.kind == "personne" and who.key:
+        c = claviers_de(m, who.key)
+        if c is not None:
+            res["moi"]["clavier"] = c
     if admin:
         res["synchro"] = m.sync_status
         res["protegees"] = sorted(m._protected)
     return res
+
+
+def claviers_de(m: CodePin, key: str) -> dict | None:
+    """État du clavier de ce site et de ceux des autres sites pour une personne (None : aucun clavier nulle part).
+    « rappel » : fenêtre d'invitation, si un clavier (ici ou ailleurs) attend son code."""
+    lieux = []
+    local = None
+    if m.clavier is not None:
+        local = m.clavier.info(key)
+        lieux.append({"lieu": local["lieu"], "etat": local["etat"], "ici": True})
+    for c in m.claviers_pairs.values():
+        if not c.get("lieu"):
+            continue
+        etat = "a_faire" if key in (c.get("a_poser") or []) else "actif" if key in (c.get("actifs") or []) else "autre"
+        lieux.append({"lieu": c["lieu"], "etat": etat, "ici": False})
+    if not lieux:
+        return None
+    out = dict(local) if local is not None else {
+        "etat": "a_faire" if any(x["etat"] == "a_faire" for x in lieux)
+        else "actif" if any(x["etat"] == "actif" for x in lieux) else "inactif",
+        "libelle": "", "message": "", "autres_droits": False, "t": None, "lieu": None, "horaires": False}
+    out["lieux"] = lieux
+    rappel = m.clavier.rappel(key) if m.clavier is not None else None
+    if rappel is None and m.pairs_a_poser(key):
+        rappel = "retaper"
+    # fenêtre d'invitation : jamais si le code est bloqué (il serait refusé de toute façon)
+    out["rappel"] = None if m.locked_for(key) else rappel
+    return out
 
 
 @websocket_api.websocket_command({
@@ -103,8 +136,8 @@ async def ws_executer(hass: HomeAssistant, conn: websocket_api.ActiveConnection,
 })
 @websocket_api.async_response
 @_handler()
-async def ws_definir(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict, m: CodePin) -> None:
-    await m.set_code(conn.user, msg["nouveau"], msg.get("ancien"), msg.get("personne"), msg.get("code_admin"))
+async def ws_definir(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict, m: CodePin) -> dict:
+    return await m.set_code(conn.user, msg["nouveau"], msg.get("ancien"), msg.get("personne"), msg.get("code_admin"))
 
 
 @websocket_api.websocket_command({
@@ -147,4 +180,30 @@ async def ws_journal(hass: HomeAssistant, conn: websocket_api.ActiveConnection, 
 @_handler(admin=True)
 async def ws_synchroniser(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict, m: CodePin) -> dict:
     await m.sync_all()
+    if m.clavier is not None:
+        await m.clavier.reconcilier()
     return {"synchro": m.sync_status}
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/clavier_activer",
+    vol.Required("code"): _PIN,
+})
+@websocket_api.async_response
+@_handler()
+async def ws_clavier_activer(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict,
+                             m: CodePin) -> dict:
+    return await m.clavier_activer(conn.user, msg["code"])
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/clavier_etats"})
+@websocket_api.async_response
+@_handler()
+async def ws_clavier_etats(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict, m: CodePin) -> dict:
+    """État du clavier de chaque personne (administrateurs : tous ; sinon : soi seul)."""
+    if m.clavier is None:
+        return {"configure": False, "personnes": []}
+    rows = m.clavier.etats()
+    if not (conn.user and conn.user.is_admin):
+        rows = [r for r in rows if r.get("user_id") == conn.user.id]
+    return {"configure": True, "personnes": rows, "derniere": m.clavier.derniere, "erreur": m.clavier.erreur}

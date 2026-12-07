@@ -9,6 +9,14 @@ Code personnel pour les actions sensibles : portes, serrures, alarmes, surveilla
 - **Commandes directes** (tuile classique, API, script lancé par un utilisateur) sur une entité protégée : signalées en mode *observation*, annulées et signalées en mode *blocage* (porte refermée, serrure reverrouillée, alarme réarmée, interrupteur remis). Les automatisations ne sont jamais contrôlées.
 - **Deux Home Assistant** : codes et blocages synchronisés automatiquement par les liaisons *Remote Home Assistant* existantes (ou une adresse + jeton administrateur dans les options). Une action sur une entité vue par la liaison (ex. `cover.grange_porte_ecurie` à la Maison) est exécutée par l'autre Home Assistant, code vérifié.
 
+## Clavier UniFi Access (facultatif)
+
+- Le code personnel est posé sur le compte UniFi Access de la personne, pour les portes choisies (ex. le portail). Home Assistant ne garde jamais le code en clair : seule l'empreinte du code posé est notée.
+- Droits et horaires donnés par le module « Rôles et accès » s'il est installé, sinon toute personne d'un compte actif.
+- Seules les politiques et horaires nommés « HA · … » sont créés et modifiés dans UniFi ; les comptes UniFi ne sont jamais supprimés ni désactivés.
+- Un code tapé sur un autre site relié est aussi posé sur le clavier de ce site.
+- Capteur de diagnostic `sensor.codes_d_acces_clavier_<lieu>` : état de chaque personne, jamais de code, d'empreinte ni d'adresse.
+
 ## Carte
 
 ```yaml
