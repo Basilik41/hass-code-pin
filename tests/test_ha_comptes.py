@@ -639,3 +639,9 @@ async def test_message_refus_interne_en_clair():
     assert "Server" not in m and "administrateur" in m
     assert "PIN" not in message_refus("CODE_CREDS_PIN_ALREADY_EXIST", "PIN already exists.")
     assert message_refus("CODE_FORBIDDEN_X", "nope").startswith("Refusé par UniFi (CODE_FORBIDDEN_X")
+
+
+async def test_detail_refus_sans_adresse():
+    from custom_components.code_pin.clavier import detail_refus
+    d = detail_refus("Invitation failed for val@exemple.invalid (code 123456)")
+    assert "@" not in d and "[adresse]" in d and "123456" not in d

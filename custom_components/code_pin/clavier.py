@@ -253,6 +253,7 @@ def etape(methode: str, chemin: str) -> str:
 def detail_refus(msg: Any) -> str:
     """Phrase de UniFi pour le journal et le diagnostic : sur une ligne, sans suite de chiffres (un code), 300 car."""
     t = re.sub(r"\s+", " ", str(msg or "")).strip()
+    t = re.sub(r"[^\s@]+@[^\s@]+", "[adresse]", t)  # jamais d'adresse e-mail (texte d'erreur de la console)
     return re.sub(r"\d{4,}", "…", t)[:300]
 
 
