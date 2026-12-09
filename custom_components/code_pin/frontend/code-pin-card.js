@@ -7,7 +7,7 @@
  * Carte « custom:code-pin-comptes-card » (administrateurs) : personnes sans compte UniFi qui marche, comptes
  * candidats et bouton « Relier » (avec confirmation) → action code_pin.relier_compte, seulement au clic.
  */
-const VERSION = "1.5.1";
+const VERSION = "1.5.2";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const IDLE_MS = 30000;
 
@@ -662,7 +662,8 @@ class CodePinComptesCard extends HTMLElement {
   set hass(h) {
     this._hass = h;
     const st = this._capteur();
-    const sig = JSON.stringify([st && st.attributes.a_relier, st && st.attributes.console, h.user && h.user.is_admin]);
+    const sig = JSON.stringify([st && st.attributes.a_relier, st && st.attributes.console, h.user && h.user.is_admin,
+      st && invitationsARenvoyer(st.attributes)]);
     if (sig !== this._sig) {
       this._sig = sig;
       // une case en cours de saisie n'est jamais redessinée sous les doigts : le redessin attend qu'on la quitte
@@ -708,7 +709,7 @@ class CodePinComptesCard extends HTMLElement {
         const s = (this._saisie[i.dataset.personne] = this._saisie[i.dataset.personne] || { email: "", nom: "" });
         s[i.dataset.champ] = i.value;
         const b = [...R.querySelectorAll("button[data-creer]")].find((x) => x.dataset.creer === i.dataset.personne);
-        if (b) b.disabled = this._enCours || !emailValide(s.email);
+        if (b) b.disabled = this._enCours || !this._pret(b.dataset.creer, b.dataset.nomp);
         const aide = [...R.querySelectorAll("[data-aide]")].find((x) => x.dataset.aide === i.dataset.personne);
         if (aide) aide.hidden = !s.email || emailValide(s.email) || i.dataset.champ !== "email";
       });
@@ -716,10 +717,17 @@ class CodePinComptesCard extends HTMLElement {
     });
     R.querySelectorAll("button[data-creer]").forEach((b) => b.addEventListener("click", () => {
       const s = this._saisie[b.dataset.creer] || {};
-      if (this._enCours || !emailValide(s.email)) return;
+      if (this._enCours || !this._pret(b.dataset.creer, b.dataset.nomp)) return;
       this._confirm = { personne: b.dataset.creer, compte: "__email__", nomP: b.dataset.nomp, email: s.email.trim(), nom: (s.nom || "").trim() };
       this._msg = null; this._render();
     }));
+  }
+
+  // adresse valide, et nom de famille saisi quand la personne n'a qu'un prénom (UniFi l'exige, 1.5.2)
+  _pret(cle, nomP) {
+    const s = this._saisie[cle] || {};
+    const seulPrenom = !String(nomP || "").trim().includes(" ");
+    return emailValide(s.email) && (!seulPrenom || nomFamilleValide(s.nom));
   }
 
   _formCreer(p) {
@@ -733,9 +741,9 @@ class CodePinComptesCard extends HTMLElement {
       <input id="${id}-e" type="email" inputmode="email" autocomplete="off" spellcheck="false" maxlength="254"
         data-champ="email" data-personne="${esc(p.cle)}" value="${esc(s.email)}" ${this._enCours || enConf ? "disabled" : ""}>
       <small class="aide err" data-aide="${esc(p.cle)}" ${!s.email || emailValide(s.email) ? "hidden" : ""}>Adresse incomplète ou mal écrite.</small>
-      ${seulPrenom ? `<label for="${id}-n">Nom de famille <small>(facultatif ; sinon UniFi affiche « ${esc(prenom)} · »)</small></label>
+      ${seulPrenom ? `<label for="${id}-n">Nom de famille de ${esc(prenom)} <small>(demandé par UniFi)</small></label>
       <input id="${id}-n" type="text" autocomplete="off" maxlength="40" data-champ="nom" data-personne="${esc(p.cle)}" value="${esc(s.nom)}" ${this._enCours || enConf ? "disabled" : ""}>` : ""}
-      ${enConf ? "" : `<button class="b p" data-creer="${esc(p.cle)}" data-nomp="${esc(p.nom)}" ${this._enCours || !emailValide(s.email) ? "disabled" : ""}>Créer son compte UniFi</button>`}
+      ${enConf ? "" : `<button class="b p" data-creer="${esc(p.cle)}" data-nomp="${esc(p.nom)}" ${this._enCours || !this._pret(p.cle, p.nom) ? "disabled" : ""}>Créer son compte UniFi</button>`}
       </div>${enConf ? this._confirmHtml() : ""}`;
   }
 
@@ -744,15 +752,19 @@ class CodePinComptesCard extends HTMLElement {
     if (a.console && a.console !== "joignable") return `<p class="note">Console UniFi Access : ${esc(a.console)}.</p>`;
     if (!a.comptes_lus) return `<p class="note">Comptes UniFi pas encore lus : revenir dans quelques minutes.</p>`;
     const liste = a.a_relier || [];
-    if (!liste.length) return `<p class="note ok">✓ Chaque personne qui a un code a un compte UniFi qui marche.</p>`;
+    const inv = invitationsARenvoyer(a);
+    const blocInv = inv.length ? `<div class="pers inv"><div class="nom">Invitations UniFi à renvoyer</div>
+      ${inv.map((x) => `<p class="note">✉️ <b>${esc(x.nom)}</b> : la console n'a pas envoyé son invitation${x.depuis ? ` (depuis le ${esc(dateCourte(x.depuis))})` : ""}. Son code marche quand même si la console l'accepte.</p>`).join("")}
+      <p class="note">À faire dans la console UniFi : <b>Paramètres › Personnes</b>, filtre <b>« Invitation en attente »</b>, choisir la personne, <b>Renvoyer l'invitation</b>. Elle l'accepte dans son e-mail : la ligne disparaît d'ici toute seule.</p></div>` : "";
+    if (!liste.length) return `${blocInv}<p class="note ok">✓ Chaque personne qui a un code a un compte UniFi qui marche.</p>`;
     const c = this._confirm;
-    return liste.map((p) => {
+    return blocInv + liste.map((p) => {
       if (p.creation) {
         const suite = p.compte_cree ? `Compte UniFi créé, invitation envoyée : ${p.nom} accepte l'invitation reçue par e-mail, puis tape son code une fois sur un écran d'ici.`
           : !p.adresse_reglee ? `Indiquez l'adresse e-mail de ${p.nom} dans Paramètres › Codes d'accès › Configurer (« Adresses e-mail pour UniFi ») : sans adresse, aucun compte n'est créé.`
           : `Création du compte UniFi en cours.`;
         return `<div class="pers"><div class="nom">${esc(p.nom)} <small>${p.compte_cree ? "Compte UniFi créé par Home Assistant" : "Compte UniFi à créer"}</small></div>
-          <p class="note">${esc(p.message && (p.etat === "refuse" || !p.compte_cree) ? p.message : suite)}</p></div>`;
+          <p class="note">${esc(p.message && (p.etat === "refuse" || !p.compte_cree) ? p.message : suite)}</p>${detailTechnique(a, p.cle)}</div>`;
       }
       const cands = (p.candidats || []).map((x) => {
         const indic = [`adresse : ${x.adresse ? "oui" : "non"}`, `code : ${x.code === null || x.code === undefined ? "?" : x.code ? "oui" : "non"}`,
@@ -768,7 +780,7 @@ class CodePinComptesCard extends HTMLElement {
         ? `<button class="b" ${this._enCours ? "disabled" : ""} data-relier="__creer__" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="">Créer son compte</button>`
         : this._formCreer(p);
       return `<div class="pers"><div class="nom">${esc(p.nom)} <small>${esc(p.message || "")}</small></div>
-        ${cands || `<p class="note">Aucun compte UniFi ne lui ressemble : créer son compte ci-dessous, ou en choisir un dans Paramètres › Codes d'accès › Configurer.</p>`}
+        ${detailTechnique(a, p.cle)}${cands || `<p class="note">Aucun compte UniFi ne lui ressemble : créer son compte ci-dessous, ou en choisir un dans Paramètres › Codes d'accès › Configurer.</p>`}
         <div class="cand">${aucun ? "" : `<button class="b" ${this._enCours ? "disabled" : ""} data-relier="__aucun__" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="">Pas de clavier pour ${esc(p.nom)}</button>`}</div>
         ${aucun ? this._confirmHtml() : ""}
         ${p.adresse_reglee ? `<div class="cand">${btnCreer}</div>` : btnCreer}${creer ? this._confirmHtml() : ""}</div>`;
@@ -844,7 +856,26 @@ ha-card { padding: 12px 16px; }
   background: var(--card-background-color, #fff); color: var(--primary-text-color, #222); min-height: 36px; box-sizing: border-box; width: 100%; }
 .form .b { align-self: flex-start; margin-top: 4px; }
 .aide.err { color: var(--error-color, #c62828); }
+.tech { margin: 2px 0 4px; font-size: .85em; color: var(--secondary-text-color, #666); }
+.pers.inv { background: rgba(255,152,0,.08); border-radius: 8px; padding: 8px; border-top: none; margin-bottom: 6px; }
 `;
+
+// personnes dont l'invitation UniFi est à renvoyer (attribut « personnes » du capteur, 1.5.2) ; jamais d'adresse
+const invitationsARenvoyer = (a) => Object.entries((a && a.personnes) || {})
+  .filter(([, p]) => p && p.invitation_a_renvoyer)
+  .map(([cle, p]) => ({ cle, nom: p.nom || cle, depuis: p.invitation_a_renvoyer.depuis || "" }));
+
+const dateCourte = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" }); };
+
+// détail du dernier refus pour l'administrateur : étape et code de la console, jamais le texte anglais en premier
+const detailTechnique = (a, cle) => {
+  const r = a && a.personnes && a.personnes[cle] && a.personnes[cle].dernier_refus;
+  if (!r || !r.code) return "";
+  return `<p class="tech">Détail : ${esc(r.code)} à l'étape « ${esc(r.etape || "?")} »${r.t ? `, le ${esc(dateCourte(r.t))}` : ""}.</p>`;
+};
+
+// même règle que le module (nom_famille) : lettres, espaces, apostrophes, traits d'union, 40 caractères au plus
+const nomFamilleValide = (v) => { const t = String(v || "").replace(/\s+/g, " ").trim(); return t.length > 0 && t.length <= 40 && /^[\p{L}][\p{L} '’-]*$/u.test(t); };
 
 // même règle que le module : une seule « @ », pas d'espace, de guillemet, de chevron, de virgule ni de parenthèse
 const emailValide = (v) => { const a = String(v || "").trim(); return a.length <= 254 && /^[^@\s"'<>,;()]+@[^@\s"'<>,;()]+\.[A-Za-z]{2,}$/.test(a); };

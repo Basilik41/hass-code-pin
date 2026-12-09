@@ -78,7 +78,15 @@ MSG_CHANGE = "Compte UniFi changé : taper son code une fois sur un écran d'ici
 MSG_CREE_ATTENTE = ("Compte UniFi créé, invitation envoyée : en attente de son code (à choisir dans Home Assistant, "
                     "puis à taper une fois sur un écran d'ici).")
 MSG_CREE = "Compte UniFi créé, invitation envoyée : taper son code une fois sur un écran d'ici."
+MSG_CREE_SANS_INVITATION_ATTENTE = ("Compte UniFi créé, mais la console n'a pas envoyé l'invitation (un administrateur "
+                                    "est prévenu) : en attente de son code (à choisir dans Home Assistant, puis à "
+                                    "taper une fois sur un écran d'ici).")
+MSG_CREE_SANS_INVITATION = ("Compte UniFi créé, mais la console n'a pas envoyé l'invitation (un administrateur est "
+                            "prévenu) : taper son code une fois sur un écran d'ici.")
 ALERTES_MAX = 500             # couples personne / compte déjà signalés (« À relier »), gardés
+INVITE_RELANCE = 6 * 3600     # s : invitation refusée par la console, nouvel essai au plus toutes les 6 h
+MSG_INVITATION = ("Le portail n'a pas encore accepté le code de {nom} : son invitation UniFi est à renvoyer depuis "
+                  "la console (un administrateur est prévenu).")
 
 
 def compte_absent(err: "UnifiErreur") -> bool:
@@ -337,6 +345,10 @@ class Clavier:
             "pose_du_code": pin_change, "t": round(time.time())}
         h = (self.mgr.codes.get(cle) or {}).get("h")
         message = message_refus(err.code, err.msg)
+        if (pin_change and not refus_du_code(err.code, err.msg)
+                and isinstance((self.etat.get(cle) or {}).get("invite_echec"), dict)):
+            # la console refuse le code d'un compte dont l'invitation n'est pas partie : c'est elle qu'il faut renvoyer
+            message = MSG_INVITATION.format(nom=(self.mgr.person(cle) or {}).get("nom", cle))
         if not refus_du_code(err.code, err.msg):
             # refus de réglage (homonymes, droits de la clé…) : retaper ne changerait rien. Pas de fenêtre
             # d'invitation en boucle : une alerte aux administrateurs (une fois par message), réessai après correction
@@ -347,7 +359,9 @@ class Clavier:
                 e["alerte"] = message
                 p = self.mgr.person(cle)
                 self.hass.async_create_task(self.mgr._alert(  # noqa: SLF001
-                    f"🔑 Clavier {self.lieu} : code de {(p or {}).get('nom', cle)} non enregistré. {message}"))
+                    f"🔑 Clavier {self.lieu} : code de {(p or {}).get('nom', cle)} non enregistré. {message} "
+                    f"(UniFi : {err.code or 'erreur'}, étape {err.etape or '?'} ; détail dans le tableau Admin › "
+                    "Santé › Comptes UniFi.)"))
             self._noter(cle, REFUSE, message)
             return
         # code lui-même refusé (déjà pris, forme) : ne plus le reproposer
@@ -466,7 +480,10 @@ class Clavier:
             self.etat.setdefault(cle, {})["creation_bloquee"] = bloque
             return False
         e = self.etat.setdefault(cle, {})
-        if e.get("cree"):
+        if e.get("cree") and isinstance(e.get("invite_echec"), dict):
+            self._noter(cle, A_FAIRE, MSG_CREE_SANS_INVITATION)
+            _LOGGER.info("Compte UniFi créé sans invitation — clavier « %s », personne « %s »", self.lieu, cle)
+        elif e.get("cree"):
             self._noter(cle, A_FAIRE, MSG_CREE)
             _LOGGER.info("Compte UniFi créé — clavier « %s », personne « %s »", self.lieu, cle)
         return True
@@ -494,7 +511,7 @@ class Clavier:
             if e.get("pin_pose") or e.get("pol"):
                 return False
         e = self.etat.setdefault(cle, {})
-        for k in ("bloque_h", "refus_h", "alerte", "invite", "invite_t", "dernier_refus", "unifi"):
+        for k in ("bloque_h", "refus_h", "alerte", "invite", "invite_t", "invite_echec", "dernier_refus", "unifi"):
             e.pop(k, None)
         e.update({"uid": None, "cree": False, "pin_h": None, "pin_pose": False, "pol": None})
         self._noter(cle, A_FAIRE, MSG_CHANGE)
@@ -508,7 +525,11 @@ class Clavier:
 
     async def _inviter(self, cle: str, p: dict[str, Any], uid: str) -> None:
         """Compte créé par Home Assistant : invitation UniFi (compte complet) envoyée une fois par adresse. Un compte
-        qui existait déjà dans UniFi n'est jamais touché. Sans adresse réglée : rien (compte d'avant la 1.4.2)."""
+        qui existait déjà dans UniFi n'est jamais touché. Sans adresse réglée : rien (compte d'avant la 1.4.2).
+
+        1.5.2 : une invitation refusée par la console ne bloque plus le code. Le refus est noté (« invitation à
+        renvoyer »), les administrateurs sont prévenus une fois avec le chemin dans la console, et un nouvel essai
+        a lieu au plus toutes les INVITE_RELANCE secondes. Seule une console injoignable interrompt la pose."""
         e = self.etat.get(cle) or {}
         email = self.email_de(cle, p)
         if not e.get("cree") or not email:
@@ -516,15 +537,42 @@ class Clavier:
         empreinte = hashlib.sha256(f"{uid}|{email.lower()}".encode()).hexdigest()[:16]
         if e.get("invite") == empreinte:
             return
-        r = await self.client.req("POST", "/users/identity/invitations", json=[{"user_id": uid, "email": email}])
-        echecs = [x for x in (r if isinstance(r, list) else []) if isinstance(x, dict)]
-        if echecs:
-            code = str(echecs[0].get("error_code") or "INVITATION")
-            raise UnifiErreur("INVITATION", f"Invitation UniFi refusée pour « {p['nom']} » ({code}) : vérifier son "
-                                            "adresse e-mail dans les options.")
+        vu = e.get("unifi")
+        if isinstance(vu, dict) and str(vu.get("email_statut") or "").upper() == "VERIFIED":
+            return  # adresse déjà vérifiée dans UniFi (invitation renvoyée et acceptée à la main) : rien à envoyer
+        ech = e.get("invite_echec")
+        if (isinstance(ech, dict) and ech.get("empreinte") == empreinte
+                and time.time() - float(ech.get("t") or 0) < INVITE_RELANCE):
+            return  # refusée il y a peu : pas de nouvel essai à chaque code tapé
+        code = ""
+        detail = ""
+        try:
+            r = await self.client.req("POST", "/users/identity/invitations", json=[{"user_id": uid, "email": email}])
+            echecs = [x for x in (r if isinstance(r, list) else []) if isinstance(x, dict)]
+            if echecs:
+                code = str(echecs[0].get("error_code") or "INVITATION")
+                detail = detail_refus(echecs[0].get("error_msg") or "")
+        except UnifiErreur as err:
+            if not err.joignable:
+                raise
+            code = str(err.code or "INVITATION")
+            detail = detail_refus(err.msg)
         e = self.etat.setdefault(cle, {})
-        e.update({"invite": empreinte, "invite_t": round(time.time())})
-        _LOGGER.info("Invitation UniFi envoyée — clavier « %s », personne « %s »", self.lieu, cle)
+        if not code:
+            e.update({"invite": empreinte, "invite_t": round(time.time())})
+            e.pop("invite_echec", None)
+            _LOGGER.info("Invitation UniFi envoyée — clavier « %s », personne « %s »", self.lieu, cle)
+            return
+        deja = isinstance(ech, dict) and ech.get("empreinte") == empreinte
+        e["invite_echec"] = {"empreinte": empreinte, "code": code, "detail": detail, "t": round(time.time()),
+                             "premier": (ech or {}).get("premier") if deja else round(time.time())}
+        _LOGGER.warning("Invitation UniFi refusée (%s) — clavier « %s », personne « %s » : %s. Le code sera "
+                        "quand même posé.", code, self.lieu, cle, detail or "(sans texte)")
+        if not deja:
+            self.hass.async_create_task(self.mgr._alert(  # noqa: SLF001
+                f"✉️ Clavier {self.lieu} : la console UniFi n'a pas envoyé l'invitation de {p['nom']} ({code}). "
+                f"Son code sera quand même posé. Pour la renvoyer : console UniFi › Paramètres › Personnes › "
+                f"filtre « Invitation en attente » › {p['nom']} › Renvoyer l'invitation."))
 
     def alias_de(self, cle: str, p: dict[str, Any]) -> str | None:
         """Nom réglé dans UniFi : par la clé de la personne (« richard=… ») ou par sa fiche (« person.basilik=… »)."""
@@ -690,8 +738,9 @@ class Clavier:
                         continue
                     e = self.etat.get(cle) or {}
                     if not has_code(rec):
-                        msg = MSG_CREE_ATTENTE if self.liens.get(cle) == LIEN_CREER and e.get("cree") \
-                            and e.get("uid") else ""
+                        msg = ((MSG_CREE_SANS_INVITATION_ATTENTE if isinstance(e.get("invite_echec"), dict)
+                                else MSG_CREE_ATTENTE)
+                               if self.liens.get(cle) == LIEN_CREER and e.get("cree") and e.get("uid") else "")
                         if e.get("pin_pose") or e.get("pol") or e.get("etat") != SANS_CODE or e.get("message") != msg:
                             await self._retirer(cle, SANS_CODE, msg)
                         continue
@@ -709,7 +758,8 @@ class Clavier:
                         if e.get("pin_pose") or e.get("pol"):
                             await self._retirer(cle, etat, msg)
                         elif e.get("etat") != etat or (etat == A_FAIRE
-                                                        and e.get("message") not in (msg, MSG_CHANGE, MSG_CREE)):
+                                                        and e.get("message") not in (msg, MSG_CHANGE, MSG_CREE,
+                                                                                     MSG_CREE_SANS_INVITATION)):
                             self._noter(cle, etat, msg)
                         continue
                     if e.get("pin_pose") and e.get("uid"):
@@ -755,6 +805,8 @@ class Clavier:
                     vu["email"] = bool(u.get("user_email"))          # présente ou non, jamais l'adresse
                     vu["email_statut"] = str(u.get("email_status") or "")
                     vu["arrivee"] = bool(u.get("onboard_time"))
+                    if vu["email_statut"].upper() == "VERIFIED":
+                        e.pop("invite_echec", None)  # invitation acceptée (renvoyée à la main) : plus rien à faire
                 pols = await self.client.req("GET", f"/users/{e['uid']}/access_policies",
                                              params={"only_user_policies": "true"})
                 vu["droits"] = sorted(str(x.get("name") or "?") for x in (pols if isinstance(pols, list) else [])
@@ -780,6 +832,10 @@ class Clavier:
                 "message": i["message"], "compte_unifi": bool(e.get("uid")), "code_pose": bool(e.get("pin_pose")),
                 "regle": e.get("pol") or "", "autres_droits": bool(e.get("autres")),
                 "cree_par_ha": bool(e.get("cree")), "invitation": _iso(e.get("invite_t")),
+                "invitation_a_renvoyer": ({"code": e["invite_echec"].get("code") or "",
+                                           "depuis": _iso(e["invite_echec"].get("premier")),
+                                           "dernier_essai": _iso(e["invite_echec"].get("t"))}
+                                          if isinstance(e.get("invite_echec"), dict) else None),
                 "suspendu": self._suspendu(cle), "depuis": _iso(e.get("t")),
                 "dernier_refus": ({**e["dernier_refus"], "t": _iso(e["dernier_refus"].get("t"))}
                                   if isinstance(e.get("dernier_refus"), dict) else None),

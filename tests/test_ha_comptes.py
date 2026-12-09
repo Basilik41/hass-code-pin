@@ -49,6 +49,8 @@ class Console:
         self.deja_pris: set[str] = set()          # codes « déjà utilisés » (restés sur une fiche supprimée)
         self.crees: list[dict] = []
         self.invitations: list[dict] = []
+        self.invitation_erreur = False            # 1.5.2 : la console refuse d'envoyer l'invitation
+        self.essais_invitation = 0
         self.n = 0
 
     def __call__(self, *_a, **_k):
@@ -84,6 +86,9 @@ class Console:
                                **json}
             return {"id": uid}
         if methode == "POST" and chemin == "/users/identity/invitations":
+            self.essais_invitation += 1
+            if self.invitation_erreur:
+                raise U("CODE_SYSTEM_ERROR", "Server system error.", 200, True, "POST /users/identity/invitations")
             self.invitations += list(json)
             return []
         if methode == "POST" and chemin == "/access_policies":
@@ -516,10 +521,13 @@ async def test_creer_compte_depuis_la_carte_avec_adresse(hass, hass_admin_user, 
 
     for email, nom, motif in (("pas-une-adresse", "", "email"), ("val@exemple", "", "email"),
                               ("val @exemple.invalid", "", "email"), ("val@exemple.invalid", "D<script>", "nom"),
-                              ("j2@exemple.invalid", "", "email_pris"), ("r@exemple.invalid", "", "email_pris")):
+                              ("val@exemple.invalid", "", "nom_requis"), ("val@exemple.invalid", "  ", "nom_requis"),
+                              ("j2@exemple.invalid", "Dupont", "email_pris"), ("r@exemple.invalid", "Dupont", "email_pris")):
         r = await cmd(personne="val", email=email, nom=nom)
         assert r["success"] and r["result"]["ok"] is False and r["result"]["erreur"] == motif, (email, r)
-    r = await cmd(personne="val", email="r@exemple.invalid")
+    r = await cmd(personne="val", email="val@exemple.invalid")
+    assert "nom de famille" in r["result"]["message"] and "Val" in r["result"]["message"]
+    r = await cmd(personne="val", email="r@exemple.invalid", nom="Dupont")
     assert "Richard Carlier" in r["result"]["message"] and "@" not in r["result"]["message"]
     r = await cmd(personne="inconnu", email="val@exemple.invalid")
     assert r["result"]["erreur"] == "personne"
@@ -553,7 +561,7 @@ async def test_creer_compte_depuis_la_carte_avec_adresse(hass, hass_admin_user, 
     assert any("adresse réglée" in j["detail"] for j in m.journal)
     [x] = [x for x in _capteur(hass).attributes["a_relier"] if x["cle"] == "val"]
     assert x["creation"] and x["compte_cree"] and x["adresse_reglee"]
-    # adresse déjà réglée pour une autre personne
+    # adresse déjà réglée pour une autre personne (Richard Carlier : nom de famille connu, pas exigé)
     r = await cmd(personne="richard", email="VAL@exemple.invalid")
     assert r["result"]["erreur"] in ("email_pris", "deja")
 
@@ -566,3 +574,68 @@ async def test_regler_paire_et_nom_famille():
     assert nom_famille("  Dupont ") == "Dupont" and nom_famille("") == "" and nom_famille("Le Gall-d’Arc") == "Le Gall-d’Arc"
     for mauvais in ("D<script>", "a=b", "Dupont,x", "12", "x" * 41, "Du\npont;"):
         assert nom_famille(mauvais) is None, mauvais
+
+
+async def test_invitation_refusee_n_empeche_pas_le_code(hass, hass_admin_user, console):
+    """1.5.2 : la console refuse l'invitation (CODE_SYSTEM_ERROR, cas réel de Val le 08/12) : le code est quand même
+    posé, l'invitation est notée « à renvoyer », une seule alerte avec le chemin dans la console, pas de nouvel essai
+    avant 6 h, et plus rien une fois l'adresse vérifiée dans UniFi."""
+    entry, _ = await _setup(hass, hass_admin_user, {"unifi_emails": "val=val@exemple.invalid",
+                                                    "unifi_comptes": {"val": LIEN_CREER}})
+    m = await _val(hass, entry)
+    alertes = _alertes(m)
+    console.invitation_erreur = True
+    await m.clavier.reconcilier()
+    await hass.async_block_till_done()
+    [c] = console.crees
+    uid = m.clavier.etat["val"]["uid"]
+    assert console.essais_invitation == 1 and not console.invitations
+    i = m.clavier.info("val")
+    assert i["etat"] != "refuse" and "n'a pas envoyé l'invitation" in i["message"]
+    inv = [x for x in alertes if x.startswith("✉️")]
+    assert len(inv) == 1 and "Invitation en attente" in inv[0] and "Val" in inv[0] and "@" not in inv[0]
+    d = _capteur(hass).attributes["personnes"]["val"]["invitation_a_renvoyer"]
+    assert d and d["code"] == "CODE_SYSTEM_ERROR" and d["depuis"]
+    assert "@" not in json.dumps(dict(_capteur(hass).attributes), ensure_ascii=False, default=str)
+    # tours suivants : pas de nouvel essai avant 6 h, pas de nouvelle alerte
+    await m.clavier.reconcilier()
+    await m.clavier.reconcilier()
+    assert console.essais_invitation == 1 and len([x for x in alertes if x.startswith("✉️")]) == 1
+    # Val tape son code : posé malgré l'invitation refusée
+    m.codes["val"] = hash_pin("3719")
+    r = await m.clavier.poser("val", "3719")
+    assert r["etat"] == "actif" and console.pins[uid] == "3719"
+    assert any(console.pols[p]["name"].startswith("HA · ") for p in console.user_pols[uid])
+    # si la console refuse aussi le code : le message dit de renvoyer l'invitation (pas l'anglais de la console)
+    del console.pins[uid]
+    console.refuse_pin.add(uid)
+    m.codes["val"] = hash_pin("5281")
+    r = await m.clavier.poser("val", "5281")
+    assert r["etat"] == "refuse" and "invitation UniFi est à renvoyer" in r["message"]
+    assert "Server system error" not in r["message"]
+    dr = _capteur(hass).attributes["personnes"]["val"]["dernier_refus"]
+    assert dr["code"] == "CODE_SYSTEM_ERROR" and dr["pose_du_code"] is True       # détail gardé pour l'Admin
+    # 6 h plus tard : nouvel essai (toujours refusé), pas de nouvelle alerte
+    m.clavier.etat["val"]["invite_echec"]["t"] -= unifi_access.INVITE_RELANCE + 1
+    console.refuse_pin.discard(uid)
+    m.codes["val"] = hash_pin("6392")
+    r = await m.clavier.poser("val", "6392")
+    assert console.essais_invitation == 2 and r["etat"] == "actif"
+    assert len([x for x in alertes if x.startswith("✉️")]) == 1
+    # invitation renvoyée et acceptée à la main : adresse vérifiée → « à renvoyer » retiré, plus aucun envoi
+    console.users[uid]["email_status"] = "VERIFIED"
+    await m.clavier.reconcilier()
+    await hass.async_block_till_done()
+    assert _capteur(hass).attributes["personnes"]["val"]["invitation_a_renvoyer"] is None
+    m.clavier.etat["val"].pop("invite", None)
+    m.codes["val"] = hash_pin("7403")
+    await m.clavier.poser("val", "7403")
+    assert console.essais_invitation == 2
+
+
+async def test_message_refus_interne_en_clair():
+    from custom_components.code_pin.clavier import message_refus
+    m = message_refus("CODE_SYSTEM_ERROR", "Server system error.")
+    assert "Server" not in m and "administrateur" in m
+    assert "PIN" not in message_refus("CODE_CREDS_PIN_ALREADY_EXIST", "PIN already exists.")
+    assert message_refus("CODE_FORBIDDEN_X", "nope").startswith("Refusé par UniFi (CODE_FORBIDDEN_X")

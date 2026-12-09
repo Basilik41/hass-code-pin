@@ -94,10 +94,14 @@ async def run(width):
         check(f"{tag} saisie et focus gardés malgré deux nouveaux états du capteur",
               await card.locator(EMAIL_VAL).input_value() == "val@exemple.invalid"
               and await page.evaluate("() => window.card.shadowRoot.activeElement?.dataset?.champ") == "email")
-        check(f"{tag} adresse valide : bouton actif, aide cachée", await card.locator(BTN_VAL).is_enabled()
-              and not await card.locator('[data-aide="val"]').is_visible())
+        check(f"{tag} adresse valide sans nom de famille (prénom seul) : bouton encore inactif, aide cachée",
+              await card.locator(BTN_VAL).is_disabled() and not await card.locator('[data-aide="val"]').is_visible())
         await card.locator(NOM_VAL).click()
         await page.keyboard.type("Dupont", delay=15)
+        check(f"{tag} nom de famille tapé : bouton actif", await card.locator(BTN_VAL).is_enabled())
+        lab = await card.locator('label[for="cp-val-n"]').inner_text()
+        check(f"{tag} libellé « Nom de famille de Val (demandé par UniFi) », plus de « · »",
+              "Nom de famille de Val" in lab and "demandé par UniFi" in lab and "·" not in lab, lab)
         await card.locator("div.titre").click()                      # quitte la case : le redessin en attente a lieu
         await page.wait_for_timeout(50)
         check(f"{tag} saisie gardée après le redessin", await card.locator(EMAIL_VAL).input_value() == "val@exemple.invalid"

@@ -235,8 +235,11 @@ def message_refus(code: str | None, msg: str | None) -> str:
         return re.sub(r"\d{4,}", "…", m)[:200]  # refus de Home Assistant lui-même : son message tel quel
     if "PERMISSION" in c or "AUTH" in c or "TOKEN" in c:
         return "Clé UniFi Access sans les droits nécessaires (utilisateurs, politiques)."
+    if "SYSTEM" in c or "INTERNAL" in c or c in ("", "ERREUR"):
+        # erreur interne de la console : rien à corriger côté personne ; le détail reste dans le diagnostic (Admin)
+        return "La console UniFi n'a pas accepté le code pour l'instant. Un administrateur est prévenu."
     txt = re.sub(r"\d{4,}", "…", m)[:120]  # jamais de suite de chiffres (un code) dans un message
-    return f"Refusé par UniFi ({c or 'erreur'}{' : ' + txt if txt else ''})."
+    return f"Refusé par UniFi ({c}{' : ' + txt if txt else ''})."
 
 
 _ID_RE = re.compile(r"/(?=[A-Za-z-]*[0-9])[0-9A-Za-z-]{8,}(?=/|$)")  # segment d'au moins 8 car. avec un chiffre

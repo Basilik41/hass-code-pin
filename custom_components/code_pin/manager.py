@@ -986,6 +986,9 @@ class CodePin:
         if famille is None:
             raise CodeError("nom", "Nom de famille invalide : lettres, espaces, apostrophes et traits d'union, "
                                    "40 caractères au plus.")
+        if not famille and len(str(self.clavier.alias_de(cle, p) or p.get("nom") or "").split()) < 2:
+            # UniFi exige un nom de famille : sans lui le compte s'appelait « Prénom · » (1.5.2)
+            raise CodeError("nom_requis", f"UniFi demande un nom de famille : indiquez celui de {p['nom']}.")
         e = self.clavier.etat.get(cle) or {}
         if e.get("uid") and self.clavier.info(cle)["etat"] == "actif":
             raise CodeError("deja", f"{p['nom']} a déjà un compte UniFi qui marche.")
