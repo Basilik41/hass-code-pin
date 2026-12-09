@@ -45,6 +45,7 @@ from .const import (
     DOMAIN,
     LIEN_AUCUN,
     LIEN_CREER,
+    LIEN_VISITEUR,
     MODE_BLOCAGE,
     MODE_OBSERVATION,
 )
@@ -294,7 +295,8 @@ class CodePinOptions(OptionsFlow):
                                                                          or r["id"] in (avant.get(cle), e.get("uid")))),
                            key=lambda r: r["nom"].lower())
             opts = [SelectOptionDict(value=LIEN_CREER, label="Créer un compte UniFi pour cette personne"),
-                    SelectOptionDict(value=LIEN_AUCUN, label="Ne pas relier (pas de clavier)")]
+                    SelectOptionDict(value=LIEN_AUCUN, label="Ne pas relier (pas de clavier)"),
+                    SelectOptionDict(value=LIEN_VISITEUR, label="Code au clavier seulement (visiteur UniFi, sans compte)")]
             opts += [SelectOptionDict(value=r["id"], label=("≈ " if r in proches else "") + libelle_compte(r))
                      for r in [*proches, *reste]]
             if user_input is not None:

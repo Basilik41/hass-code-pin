@@ -58,6 +58,7 @@ from .const import (
     EVENT_ACTION,
     LIEN_AUCUN,
     LIEN_CREER,
+    LIEN_VISITEUR,
     GATE_TTL,
     JOURNAL_DAYS,
     JOURNAL_MAX,
@@ -938,7 +939,8 @@ class CodePin:
         if p is None:
             raise CodeError("personne", "Personne inconnue.")
         compte = str(compte or "").strip()
-        nom_compte = {LIEN_CREER: "« créer un compte »", LIEN_AUCUN: "« ne pas relier »"}.get(compte)
+        nom_compte = {LIEN_CREER: "« créer un compte »", LIEN_AUCUN: "« ne pas relier »",
+                      LIEN_VISITEUR: "« code au clavier seulement »"}.get(compte)
         if compte == LIEN_CREER and not self.clavier.email_de(cle, p):
             raise CodeError("email_manquant", f"Indiquez d'abord l'adresse e-mail de {p['nom']} dans les réglages "
                                               "(Codes d'accès › Configurer › « Adresses e-mail pour UniFi ») : "

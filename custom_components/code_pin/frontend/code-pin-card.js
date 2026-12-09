@@ -769,7 +769,8 @@ class CodePinComptesCard extends HTMLElement {
           : !p.adresse_reglee ? `Indiquez l'adresse e-mail de ${p.nom} dans Paramètres › Codes d'accès › Configurer (« Adresses e-mail pour UniFi ») : sans adresse, aucun compte n'est créé.`
           : `Création du compte UniFi en cours.`;
         return `<div class="pers"><div class="nom">${esc(p.nom)} <small>${p.compte_cree ? "Compte UniFi créé par Home Assistant" : "Compte UniFi à créer"}</small></div>
-          <p class="note">${esc(p.message && (p.etat === "refuse" || !p.compte_cree) ? p.message : suite)}</p>${detailTechnique(a, p.cle)}</div>`;
+          <p class="note">${esc(p.message && (p.etat === "refuse" || !p.compte_cree) ? p.message : suite)}</p>${detailTechnique(a, p.cle)}
+          ${this._btnVisiteur(p)}</div>`;
       }
       const cands = (p.candidats || []).map((x) => {
         const indic = [`adresse : ${x.adresse ? "oui" : "non"}`, `code : ${x.code === null || x.code === undefined ? "?" : x.code ? "oui" : "non"}`,
@@ -788,8 +789,17 @@ class CodePinComptesCard extends HTMLElement {
         ${detailTechnique(a, p.cle)}${cands || `<p class="note">Aucun compte UniFi ne lui ressemble : créer son compte ci-dessous, ou en choisir un dans Paramètres › Codes d'accès › Configurer.</p>`}
         <div class="cand">${aucun ? "" : `<button class="b" ${this._enCours ? "disabled" : ""} data-relier="__aucun__" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="">Pas de clavier pour ${esc(p.nom)}</button>`}</div>
         ${aucun ? this._confirmHtml() : ""}
-        ${p.adresse_reglee ? `<div class="cand">${btnCreer}</div>` : btnCreer}${creer ? this._confirmHtml() : ""}</div>`;
+        ${p.adresse_reglee ? `<div class="cand">${btnCreer}</div>` : btnCreer}${creer ? this._confirmHtml() : ""}
+        ${this._btnVisiteur(p)}</div>`;
     }).join("");
+  }
+
+  // 1.5.5 : « code au clavier seulement » (visiteur UniFi, sans compte ni invitation)
+  _btnVisiteur(p) {
+    const c = this._confirm;
+    if (c && c.personne === p.cle && c.compte === "__visiteur__") return this._confirmHtml();
+    return `<div class="cand"><div><small>Sans compte ni e-mail : un code au clavier, valable jusqu'à sa date de fin.</small></div>
+      <button class="b" ${this._enCours ? "disabled" : ""} data-relier="__visiteur__" data-personne="${esc(p.cle)}" data-nomp="${esc(p.nom)}" data-nomc="">Code au clavier seulement</button></div>`;
   }
 
   _confirmHtml() {
@@ -800,9 +810,11 @@ class CodePinComptesCard extends HTMLElement {
       ? `Ne pas relier ${c.nomP} à UniFi : son code ne servira pas au clavier.`
       : c.compte === "__creer__"
       ? `Créer le compte UniFi de ${c.nomP} ? UniFi lui envoie une invitation par e-mail ; ensuite ${c.nomP} tape son code une fois sur un écran d'ici.`
+      : c.compte === "__visiteur__"
+      ? `Code au clavier seulement pour ${c.nomP} ? Pas de compte UniFi ni d'e-mail : ${c.nomP} tape son code une fois sur un écran d'ici. Un compte UniFi créé pour ${c.nomP} par Home Assistant sera supprimé.`
       : `Relier ${c.nomP} au compte UniFi « ${c.nomC} » ? ${c.nomP} devra retaper son code une fois sur un écran (rien ne s'ouvre).`;
     return `<div class="conf"><div>${esc(q)}</div><div class="btns">
-      <button class="b p" data-k="oui" ${this._enCours ? "disabled" : ""}>${this._enCours ? "…" : ["__creer__", "__email__"].includes(c.compte) ? "Oui, créer" : "Oui, relier"}</button>
+      <button class="b p" data-k="oui" ${this._enCours ? "disabled" : ""}>${this._enCours ? "…" : ["__creer__", "__email__"].includes(c.compte) ? "Oui, créer" : c.compte === "__visiteur__" ? "Oui" : "Oui, relier"}</button>
       <button class="b" data-k="non" ${this._enCours ? "disabled" : ""}>Annuler</button></div></div>`;
   }
 
@@ -838,6 +850,7 @@ class CodePinComptesCard extends HTMLElement {
       await this._hass.callService("code_pin", "relier_compte", { personne: c.personne, compte: c.compte });
       this._msg = { ok: true, texte: c.compte === "__aucun__" ? `C'est noté : pas de clavier pour ${c.nomP}.`
         : c.compte === "__creer__" ? `C'est demandé : le compte UniFi de ${c.nomP} est créé dans la minute, puis l'invitation part.`
+        : c.compte === "__visiteur__" ? `C'est noté : ${c.nomP} tape son code une fois sur un écran d'ici, et le portail l'accepte.`
         : `C'est relié. ${c.nomP} devra retaper son code une fois sur un écran.` };
     } catch (e) {
       this._msg = { ok: false, texte: (e && e.message) || "Échec : rien n'a été changé." };

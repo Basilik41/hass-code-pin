@@ -79,8 +79,10 @@ async def run(width):
         for _ in range(5):
             await page.evaluate("() => { window.card.hass = window.mk(true, { ...window.attrs }); }")
         check(f"{tag} aucune action à l'affichage", await page.evaluate("() => window.appels.length") == 0)
-        n = await page.evaluate(f"() => {R}.querySelectorAll('button[data-relier]').length")
+        n = await page.evaluate(f"() => {R}.querySelectorAll('button[data-relier]:not([data-relier=\"__visiteur__\"])').length")
         check(f"{tag} « Relier » par compte, « Pas de clavier », « Créer son compte » si adresse", n == 5, n)
+        nv = await page.evaluate(f"() => {R}.querySelectorAll('button[data-relier=\"__visiteur__\"]').length")
+        check(f"{tag} « Code au clavier seulement » pour chaque personne à relier (1.5.5)", nv == 4, nv)
         check(f"{tag} Julie sans adresse : champ « Adresse e-mail de Julie » (1.5.1)",
               "Adresse e-mail de Julie" in txt and not await page.evaluate(
                   f"() => !!{R}.querySelector('button[data-relier=\"__creer__\"][data-personne=\"julie\"]')"))
@@ -116,6 +118,20 @@ async def run(width):
                                                               {"personne": "val", "compte": "__creer__"}]], appels)
         msg = await page.evaluate(f"() => {R}.querySelector('.msg').textContent")
         check(f"{tag} message de création", "compte UniFi de Val" in msg, msg)
+        # 1.5.5 : « Code au clavier seulement » pour Val : confirmation, puis une seule action
+        await page.evaluate("() => { window.appels = []; }")
+        await page.evaluate(f"() => {R}.querySelector('button[data-relier=\"__visiteur__\"][data-personne=\"val\"]').click()")
+        conf = await page.evaluate(f"() => {R}.querySelector('.conf')?.textContent || ''")
+        check(f"{tag} « Code seul » demande confirmation", "Code au clavier seulement pour Val" in conf
+              and "sera supprimé" in conf, conf)
+        check(f"{tag} rien avant « Oui »", await page.evaluate("() => window.appels.length") == 0)
+        await page.evaluate(f"() => {{ const b = {R}.querySelector('[data-k=\"oui\"]'); b.click(); b.click(); }}")
+        await page.wait_for_function(f"() => {R}.querySelector('.msg')", timeout=5000)
+        appels = await page.evaluate("() => window.appels")
+        check(f"{tag} code seul : une seule action", appels == [["code_pin", "relier_compte",
+                                                                {"personne": "val", "compte": "__visiteur__"}]], appels)
+        msg = await page.evaluate(f"() => {R}.querySelector('.msg').textContent")
+        check(f"{tag} message du code seul", "tape son code une fois" in msg, msg)
         # erreur du service affichée, rien d'autre
         await page.evaluate("() => { window.echec = true; window.appels = []; }")
         await page.evaluate(f"() => {R}.querySelector('button[data-relier=\"__aucun__\"]').click()")

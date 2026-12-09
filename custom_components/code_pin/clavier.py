@@ -12,7 +12,7 @@ import unicodedata
 from datetime import date, datetime
 from typing import Any
 
-from .const import LIEN_AUCUN, LIEN_CREER
+from .const import LIEN_AUCUN, LIEN_CREER, LIEN_VISITEUR
 
 PREFIXE = "HA · "                     # objets UniFi créés par le module (politiques, horaires)
 LIEU_DEFAUT = "Portail"               # nom du clavier (porte) sur ce site : « Portail », « Sellerie »…
@@ -268,7 +268,7 @@ def pin_present(u: Any) -> bool | None:
 
 
 # ───────── comptes UniFi à relier (1.5.0) ─────────
-SPECIAUX = (LIEN_CREER, LIEN_AUCUN)
+SPECIAUX = (LIEN_CREER, LIEN_AUCUN, LIEN_VISITEUR)
 _ID_UNIFI = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 CANDIDATS_MAX = 10
 _STATUTS = {"ACTIVE": "actif", "PENDING": "en attente", "DEACTIVATED": "désactivé"}

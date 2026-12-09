@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "code_pin"
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 
 CARD_URL = f"/{DOMAIN}/code-pin-card.js"
 STORE_CODES = f"{DOMAIN}.codes"
@@ -32,6 +32,7 @@ CONF_UA_EMAILS = "unifi_emails"         # « julie=julie@… » : adresse du com
 CONF_UA_COMPTES = "unifi_comptes"       # {personne: identifiant UniFi | LIEN_CREER | LIEN_AUCUN} : compte choisi (1.5.0)
 LIEN_CREER = "__creer__"                # « Créer un compte » (jamais relié par le nom)
 LIEN_AUCUN = "__aucun__"                # « Ne pas relier » : pas de clavier pour cette personne
+LIEN_VISITEUR = "__visiteur__"          # 1.5.5 : « Code au clavier seulement » : visiteur UniFi, sans compte
 SERVICE_RELIER = "relier_compte"        # action réservée aux administrateurs : relier une personne à un compte UniFi
 
 MODE_OBSERVATION = "observation"

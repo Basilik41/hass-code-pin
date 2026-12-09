@@ -4,7 +4,12 @@
   il part aussitôt vers la console, n'est jamais enregistré, jamais écrit dans le journal ni dans un événement.
 - Droits : rôle et horaires donnés par le module de rôles (« code_pin_droits »), sinon toute personne d'un compte
   actif. Hors droit (compte désactivé, fin de date, rôle sans clavier) → le code est retiré du compte UniFi.
-- Les comptes UniFi ne sont jamais supprimés ni désactivés. Seules les politiques et horaires nommés « HA · … »
+- 1.5.5, « Code au clavier seulement » (LIEN_VISITEUR) : la console de Les Roches refuse tout code sur un compte
+  créé par l'API (sans identité UniFi). La personne est alors un VISITEUR UniFi : fiche à son nom, portes du
+  clavier, valable jusqu'à sa date de fin (sinon un an, prolongé seul), code posé dessus. Retrait (départ, date
+  passée, « Ne pas relier ») = la fiche de visiteur est supprimée. Un compte UniFi créé par Home Assistant et
+  abandonné pour ce mode est supprimé ; tout autre compte n'est jamais touché.
+- Les comptes UniFi ne sont jamais supprimés ni désactivés (sauf celui que Home Assistant a créé, ci-dessus). Seules les politiques et horaires nommés « HA · … »
   sont créés et modifiés ; les autres droits d'un compte UniFi existant sont gardés tels quels.
 """
 from __future__ import annotations
@@ -13,6 +18,7 @@ import asyncio
 import hashlib
 import logging
 import time
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -56,7 +62,7 @@ from .clavier import (
     separer_nom,
     trouver_compte,
 )
-from .const import DOMAIN, LIEN_AUCUN, LIEN_CREER, STORE_VERSION
+from .const import DOMAIN, LIEN_AUCUN, LIEN_CREER, LIEN_VISITEUR, STORE_VERSION
 from .pin import check_pin, has_code
 
 if TYPE_CHECKING:
@@ -84,6 +90,9 @@ MSG_CREE_SANS_INVITATION_ATTENTE = ("Compte UniFi créé, mais la console n'a pa
 MSG_CREE_SANS_INVITATION = ("Compte UniFi créé, mais la console n'a pas envoyé l'invitation (un administrateur est "
                             "prévenu) : taper son code une fois sur un écran d'ici.")
 ALERTES_MAX = 500             # couples personne / compte déjà signalés (« À relier »), gardés
+VISITEUR_DUREE = 365 * 86400   # s : visiteur sans date de fin, valable un an
+VISITEUR_PROLONGER = 30 * 86400  # s : prolongé au tour qui suit, quand il lui reste moins de 30 jours
+VISITEUR_REMARQUE = "Home Assistant · {cle}"
 INVITE_RELANCE = 6 * 3600     # s : invitation refusée par la console, nouvel essai au plus toutes les 6 h
 MSG_INVITATION = ("Le portail n'a pas encore accepté le code de {nom} : son invitation UniFi est à renvoyer depuis "
                   "la console (un administrateur est prévenu).")
@@ -286,6 +295,8 @@ class Clavier:
                 await self._retirer(cle, INACTIF, d.get("raison") or "")
                 await self._sauver()
                 return self.info(cle)
+            if self.liens.get(cle) == LIEN_VISITEUR:
+                return await self._poser_visiteur(cle, p, d, pin, rec)
             try:
                 if not await self._suivre_lien(cle):
                     await self._sauver()
@@ -311,6 +322,126 @@ class Clavier:
             self._noter(cle, ACTIF, "", pol=pol, autres=autres, user_id=p.get("user_id"))
             await self._sauver()
             return self.info(cle)
+
+    # ───────── 1.5.5 : visiteur UniFi (« code au clavier seulement ») ─────────
+    def _fin_visiteur(self, d: dict[str, Any], actuelle: int | None = None) -> int:
+        """Fin de validité de la fiche : fin du jour de la date de fin du droit, sinon un an (gardée tant qu'il
+        reste plus de 30 jours, pour ne pas réécrire la fiche à chaque tour)."""
+        j = d.get("jusqu_au")
+        if j:
+            jour = dt_util.parse_date(str(j))
+            if jour is not None:
+                fin = dt_util.start_of_local_day(jour) + timedelta(days=1)
+                return int(fin.timestamp()) - 1
+        maint = int(time.time())
+        if actuelle and actuelle - maint > VISITEUR_PROLONGER:
+            return int(actuelle)
+        return maint + VISITEUR_DUREE
+
+    def _corps_visiteur(self, cle: str, p: dict[str, Any], d: dict[str, Any], debut: int, fin: int) -> dict:
+        prenom, nom = separer_nom(self.alias_de(cle, p) or p["nom"])
+        corps: dict[str, Any] = {
+            "first_name": prenom, "last_name": nom or "Home Assistant",
+            "remarks": VISITEUR_REMARQUE.format(cle=cle), "visit_reason": "Others",
+            "start_time": int(debut), "end_time": int(fin),
+            "resources": [{"type": "door", "id": x} for x in self.portes]}
+        if d.get("plages"):
+            _nom, sem = politique_voulue(cle, d, self.lieu)
+            if sem is not None:
+                corps["week_schedule"] = sem
+        return corps
+
+    async def _fiche_visiteur(self, cle: str, p: dict[str, Any], d: dict[str, Any], creer: bool = True) -> str | None:
+        """Fiche de visiteur de la personne : retrouvée (identifiant gardé), mise à jour si portes, horaires ou fin
+        ont changé, sinon créée. Renvoie son identifiant."""
+        e = self.etat.setdefault(cle, {})
+        vid, actuelle, debut = e.get("vid"), None, None
+        if vid:
+            try:
+                v = await self.client.req("GET", f"/visitors/{vid}")
+            except UnifiErreur as err:
+                if not compte_absent(err):
+                    raise
+                v = None
+            if isinstance(v, dict) and v.get("id"):
+                actuelle, debut = _entier(v.get("end_time")), _entier(v.get("start_time"))
+            else:
+                e.update({"vid": None, "vemp": None, "pin_pose": False})  # supprimée à la main dans UniFi
+                vid = None
+        fin = self._fin_visiteur(d, actuelle)
+        if not vid and not creer:
+            return None
+        if not vid:
+            corps = self._corps_visiteur(cle, p, d, int(time.time()) - 60, fin)
+            r = await self.client.req("POST", "/visitors", json=corps)
+            if not isinstance(r, dict) or not r.get("id"):
+                raise UnifiErreur("CREATION", "Fiche de visiteur UniFi non créée.", etape="POST /visitors")
+            e.update({"vid": str(r["id"]), "vemp": empreinte({**corps, "start_time": 0})})
+            _LOGGER.info("Visiteur UniFi créé — clavier « %s », personne « %s »", self.lieu, cle)
+            return str(r["id"])
+        corps = self._corps_visiteur(cle, p, d, debut or int(time.time()) - 60, fin)
+        emp = empreinte({**corps, "start_time": 0})
+        if e.get("vemp") != emp or fin != actuelle:
+            await self.client.req("PUT", f"/visitors/{vid}", json=corps)
+            e["vemp"] = emp
+        return str(vid)
+
+    async def _supprimer_visiteur(self, cle: str) -> None:
+        e = self.etat.get(cle) or {}
+        vid = e.get("vid")
+        if vid:
+            try:
+                await self.client.req("DELETE", f"/visitors/{vid}", params={"is_force": "true"})
+            except UnifiErreur as err:
+                if not compte_absent(err):
+                    raise
+            _LOGGER.info("Visiteur UniFi supprimé — clavier « %s », personne « %s »", self.lieu, cle)
+        e.update({"vid": None, "vemp": None})
+
+    async def _quitter_compte(self, cle: str) -> None:
+        """Passage en « code au clavier seulement » : code et droits « HA · » retirés de l'ancien compte UniFi ;
+        s'il a été créé par Home Assistant, il est supprimé (sans identité, il ne servirait jamais)."""
+        e = self.etat.get(cle) or {}
+        uid = e.get("uid")
+        if not uid:
+            return
+        if e.get("pin_pose") or e.get("pol"):
+            await self._retirer(cle, A_FAIRE, "")
+            e = self.etat.get(cle) or {}
+            if e.get("pin_pose") or e.get("pol"):
+                raise UnifiErreur("ANCIEN_COMPTE", "Ancien compte UniFi pas encore nettoyé : nouvel essai au tour "
+                                                   "suivant.", etape="ancien compte")
+        if e.get("cree"):
+            try:
+                await self.client.req("DELETE", f"/users/{uid}")
+                _LOGGER.info("Compte UniFi créé par Home Assistant supprimé (passage en code seul) — clavier « %s », "
+                             "personne « %s »", self.lieu, cle)
+            except UnifiErreur as err:
+                if not compte_absent(err):
+                    raise
+        e = self.etat.setdefault(cle, {})
+        for k in ("invite", "invite_t", "invite_echec", "unifi", "alerte", "creation_bloquee"):
+            e.pop(k, None)
+        e.update({"uid": None, "cree": False, "pol": None})
+
+    async def _poser_visiteur(self, cle: str, p: dict[str, Any], d: dict[str, Any], pin: str,
+                              rec: dict[str, Any] | None) -> dict[str, Any]:
+        try:
+            await self._quitter_compte(cle)
+            vid = await self._fiche_visiteur(cle, p, d)
+            assert vid is not None
+            await self.client.req("PUT", f"/visitors/{vid}/pin_codes", json={"pin_code": pin})
+        except UnifiErreur as err:
+            self._echec(cle, err, pin_change=True)
+            await self._sauver()
+            return self.info(cle)
+        e = self.etat.setdefault(cle, {})
+        e.update({"pin_h": (rec or {}).get("h"), "pin_pose": True, "refus_h": None})
+        for k in ("bloque_h", "alerte", "dernier_refus"):
+            e.pop(k, None)
+        self._noter(cle, ACTIF, "", pol=None, autres=False, user_id=p.get("user_id"))
+        await self._sauver()
+        return self.info(cle)
 
     def a_poser(self, cle: str) -> bool:
         """Le code connu ici n'est pas (encore) celui du clavier : à poser au prochain usage du code."""
@@ -500,6 +631,16 @@ class Clavier:
         la personne retape son code une fois. Faux tant que l'ancien compte n'a pas pu être nettoyé."""
         lien = self.liens.get(cle)
         e = self.etat.get(cle) or {}
+        if lien != LIEN_VISITEUR and e.get("vid"):
+            # sortie du mode « code seul » : la fiche de visiteur disparaît (le code ne doit plus ouvrir)
+            await self._supprimer_visiteur(cle)
+            e = self.etat.setdefault(cle, {})
+            e.update({"pin_pose": False, "pin_h": None})
+            if lien != LIEN_AUCUN:
+                self._noter(cle, A_FAIRE, MSG_CHANGE)
+        if lien == LIEN_VISITEUR:
+            await self._quitter_compte(cle)
+            return True
         uid = e.get("uid")
         if not uid or not lien or lien == LIEN_AUCUN:
             return True
@@ -703,6 +844,9 @@ class Clavier:
         e = self.etat.get(cle) or {}
         uid = e.get("uid")
         try:
+            if e.get("vid"):
+                await self._supprimer_visiteur(cle)  # départ : la fiche de visiteur (et son code) disparaît
+                e["pin_pose"] = False
             if uid and e.get("pin_pose"):
                 try:
                     await self.client.req("DELETE", f"/users/{uid}/pin_codes")
@@ -771,7 +915,7 @@ class Clavier:
                             # fiche renommée (ex. alias changé) : le même compte UniFi sert à la nouvelle clé,
                             # rien n'y est retiré ; l'ancienne fiche est simplement oubliée
                             self.etat.pop(cle, None)
-                        elif e.get("pin_pose") or e.get("pol"):
+                        elif e.get("pin_pose") or e.get("pol") or e.get("vid"):
                             await self._retirer(cle, INACTIF, "personne retirée")
                         continue
                     d = await self.droit(p)
@@ -787,11 +931,11 @@ class Clavier:
                         msg = ((MSG_CREE_SANS_INVITATION_ATTENTE if isinstance(e.get("invite_echec"), dict)
                                 else MSG_CREE_ATTENTE)
                                if self.liens.get(cle) == LIEN_CREER and e.get("cree") and e.get("uid") else "")
-                        if e.get("pin_pose") or e.get("pol") or e.get("etat") != SANS_CODE or e.get("message") != msg:
+                        if e.get("pin_pose") or e.get("pol") or e.get("vid") or e.get("etat") != SANS_CODE or e.get("message") != msg:
                             await self._retirer(cle, SANS_CODE, msg)
                         continue
                     if not d["autorise"]:
-                        if e.get("pin_pose") or e.get("pol") or e.get("etat") != INACTIF \
+                        if e.get("pin_pose") or e.get("pol") or e.get("vid") or e.get("etat") != INACTIF \
                                 or e.get("message") != (d.get("raison") or ""):
                             await self._retirer(cle, INACTIF, d.get("raison") or "")
                         continue
@@ -801,12 +945,21 @@ class Clavier:
                         refuse = rec.get("h") in (e.get("refus_h"), e.get("bloque_h"))
                         etat, msg = (REFUSE, e.get("message") or "") if refuse else (
                             A_FAIRE, "Taper son code une fois sur un écran d'ici.")
-                        if e.get("pin_pose") or e.get("pol"):
+                        if e.get("pin_pose") or e.get("pol") or e.get("vid"):
                             await self._retirer(cle, etat, msg)
                         elif e.get("etat") != etat or (etat == A_FAIRE
                                                         and e.get("message") not in (msg, MSG_CHANGE, MSG_CREE,
                                                                                      MSG_CREE_SANS_INVITATION)):
                             self._noter(cle, etat, msg)
+                        continue
+                    if e.get("pin_pose") and e.get("vid"):
+                        # 1.5.5 : fiche de visiteur gardée à jour (portes, horaires, date de fin, prolongation)
+                        if await self._fiche_visiteur(cle, p, d, creer=False) is None:
+                            # supprimée à la main dans UniFi : le code n'y est plus, le retaper une fois
+                            self._noter(cle, A_FAIRE, "Taper son code une fois sur un écran d'ici.",
+                                        pin_pose=False, pin_h=None)
+                        elif e.get("etat") != ACTIF:
+                            self._noter(cle, ACTIF, "")
                         continue
                     if e.get("pin_pose") and e.get("uid"):
                         pol = await self._politique(cle, d)
@@ -839,6 +992,9 @@ class Clavier:
         code PIN posé ou non, noms de ses droits. Jamais le code ni son empreinte UniFi."""
         for cle in sorted(cles):
             e = self.etat.get(cle)
+            if e and e.get("vid"):
+                await self._relever_visiteur(e)
+                continue
             if not e or not e.get("uid"):
                 continue
             vu: dict[str, Any] = {"t": round(time.time())}
@@ -866,6 +1022,25 @@ class Clavier:
                     vu["erreur"] = f"{err.code} ({err.etape})"
             e["unifi"] = vu
 
+    async def _relever_visiteur(self, e: dict[str, Any]) -> None:
+        vu: dict[str, Any] = {"t": round(time.time()), "type": "visiteur"}
+        try:
+            v = await self.client.req("GET", f"/visitors/{e['vid']}")
+            vu["compte"] = isinstance(v, dict)
+            if isinstance(v, dict):
+                vu["statut"] = str(v.get("status") or "")
+                vu["code_pin"] = pin_present(v)
+                vu["portes"] = len(v.get("resources") or []) if isinstance(v.get("resources"), list) else None
+                fin = _entier(v.get("end_time"))
+                vu["fin"] = _iso(fin) if fin else None
+        except UnifiErreur as err:
+            if not err.joignable:
+                return
+            vu["compte"] = False if compte_absent(err) else None
+            if not compte_absent(err):
+                vu["erreur"] = f"{err.code} ({err.etape})"
+        e["unifi"] = vu
+
     def diagnostic(self) -> dict[str, Any]:
         """Tout l'état du clavier, sans code ni empreinte ni identifiant : capteur de diagnostic et journal."""
         noms = {p["key"]: p["nom"] for p in self.mgr.persons()}
@@ -876,6 +1051,7 @@ class Clavier:
             personnes[cle] = {
                 "nom": noms.get(cle, "(fiche retirée)"), "etat": i["etat"], "libelle": i["libelle"],
                 "message": i["message"], "compte_unifi": bool(e.get("uid")), "code_pose": bool(e.get("pin_pose")),
+                "visiteur_unifi": bool(e.get("vid")),
                 "regle": e.get("pol") or "", "autres_droits": bool(e.get("autres")),
                 "cree_par_ha": bool(e.get("cree")), "invitation": _iso(e.get("invite_t")),
                 "invitation_a_renvoyer": ({"code": e["invite_echec"].get("code") or "",
@@ -914,7 +1090,8 @@ class Clavier:
     # ───────── comptes à relier (1.5.0) ─────────
     def type_lien(self, cle: str) -> str:
         lien = self.liens.get(cle)
-        return {None: "automatique", LIEN_CREER: "créer un compte", LIEN_AUCUN: "ne pas relier"}.get(lien, "choisi")
+        return {None: "automatique", LIEN_CREER: "créer un compte", LIEN_AUCUN: "ne pas relier",
+                LIEN_VISITEUR: "code au clavier seulement"}.get(lien, "choisi")
 
     async def _lire_comptes(self) -> None:
         """Liste des comptes UniFi (lecture seule), résumée : jamais d'adresse ni de code gardés."""
@@ -991,6 +1168,13 @@ class Clavier:
         for p in self.mgr.persons():
             out.append({"cle": p["key"], "nom": p["nom"], "user_id": p.get("user_id"), **self.info(p["key"])})
         return out
+
+
+def _entier(v: Any) -> int | None:
+    try:
+        return int(v) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _iso(t: Any) -> str | None:
