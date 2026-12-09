@@ -593,7 +593,7 @@ async def test_invitation_refusee_n_empeche_pas_le_code(hass, hass_admin_user, c
     i = m.clavier.info("val")
     assert i["etat"] != "refuse" and "n'a pas envoyé l'invitation" in i["message"]
     inv = [x for x in alertes if x.startswith("✉️")]
-    assert len(inv) == 1 and "Invitation en attente" in inv[0] and "Val" in inv[0] and "@" not in inv[0]
+    assert len(inv) == 1 and "Renvoyer l'invitation" in inv[0] and "Val" in inv[0] and "@" not in inv[0]
     d = _capteur(hass).attributes["personnes"]["val"]["invitation_a_renvoyer"]
     assert d and d["code"] == "CODE_SYSTEM_ERROR" and d["depuis"]
     assert "@" not in json.dumps(dict(_capteur(hass).attributes), ensure_ascii=False, default=str)
@@ -645,3 +645,95 @@ async def test_detail_refus_sans_adresse():
     from custom_components.code_pin.clavier import detail_refus
     d = detail_refus("Invitation failed for val@exemple.invalid (code 123456)")
     assert "@" not in d and "[adresse]" in d and "123456" not in d
+
+
+async def test_invitation_relancee_sans_attendre_le_code(hass, hass_admin_user, console):
+    """1.5.3 (cas réel de Val le 09/12) : invitation refusée à la création, Val n'a pas encore retapé son code. Les
+    tours suivants la retentent toutes les 6 h sans attendre le code ; l'état le dit (« refusee » puis « envoyee »)."""
+    entry, _ = await _setup(hass, hass_admin_user, {"unifi_emails": "val=val@exemple.invalid",
+                                                    "unifi_comptes": {"val": LIEN_CREER}})
+    m = await _val(hass, entry)
+    alertes = _alertes(m)
+    console.invitation_erreur = True
+    await m.clavier.reconcilier()
+    await hass.async_block_till_done()
+    pv = _capteur(hass).attributes["personnes"]["val"]
+    assert pv["invitation_statut"] == "refusee" and pv["nom_dans_unifi"] and console.essais_invitation == 1
+    await m.clavier.reconcilier()
+    assert console.essais_invitation == 1                                     # pas avant 6 h
+    console.invitation_erreur = False
+    m.clavier.etat["val"]["invite_echec"]["t"] -= unifi_access.INVITE_RELANCE + 1
+    await m.clavier.reconcilier()
+    await hass.async_block_till_done()
+    assert console.essais_invitation == 2 and len(console.invitations) == 1
+    assert not m.codes.get("val")                                             # sans que Val ait tapé de code
+    assert _capteur(hass).attributes["personnes"]["val"]["invitation_statut"] == "envoyee"
+    await m.clavier.reconcilier()
+    assert console.essais_invitation == 2                                     # partie : plus de nouvel essai
+    assert len([x for x in alertes if x.startswith("✉️")]) == 1
+    # acceptée : « acceptee »
+    console.users[m.clavier.etat["val"]["uid"]]["email_status"] = "VERIFIED"
+    await m.clavier.reconcilier()
+    await hass.async_block_till_done()
+    assert _capteur(hass).attributes["personnes"]["val"]["invitation_statut"] == "acceptee"
+
+
+async def test_etat_d_avant_la_1_5_2_reinvite(hass, hass_admin_user, console):
+    """Compte créé par une version qui ne notait pas le refus (cas réel de Val) : invitation renvoyée au premier tour."""
+    entry, _ = await _setup(hass, hass_admin_user, {"unifi_emails": "val=val@exemple.invalid",
+                                                    "unifi_comptes": {"val": LIEN_CREER}})
+    m = await _val(hass, entry)
+    _alertes(m)
+    console.invitation_erreur = True
+    await m.clavier.reconcilier()
+    e = m.clavier.etat["val"]
+    e.pop("invite_echec")                                                      # état laissé par la 1.5.1
+    e.pop("invite", None)
+    console.invitation_erreur = False
+    await m.clavier.reconcilier()
+    assert console.essais_invitation == 2 and len(console.invitations) == 1
+
+
+async def test_bouton_renvoyer_l_invitation(hass, hass_admin_user, hass_read_only_access_token, hass_ws_client,
+                                           console):
+    entry, _ = await _setup(hass, hass_admin_user, {"unifi_emails": "val=val@exemple.invalid",
+                                                    "unifi_comptes": {"val": LIEN_CREER}})
+    m = await _val(hass, entry)
+    alertes = _alertes(m)
+    console.invitation_erreur = True
+    await m.clavier.reconcilier()
+    ws = await hass_ws_client(hass)
+    n = 0
+
+    async def cmd(personne):
+        nonlocal n
+        n += 1
+        await ws.send_json({"id": n, "type": "code_pin/renvoyer_invitation", "personne": personne})
+        return await ws.receive_json()
+
+    # encore refusée : essayé tout de suite (pas de délai de 6 h), pas de nouvelle alerte, message en clair
+    r = await cmd("val")
+    assert r["result"]["ok"] and r["result"]["resultat"] == "refusee" and "CODE_SYSTEM_ERROR" in r["result"]["message"]
+    assert console.essais_invitation == 2 and len([x for x in alertes if x.startswith("✉️")]) == 1
+    console.invitation_erreur = False
+    r = await cmd("val")
+    assert r["result"]["resultat"] == "envoyee" and console.essais_invitation == 3 and len(console.invitations) == 1
+    # renvoyer encore (mail perdu) : possible
+    r = await cmd("val")
+    assert r["result"]["resultat"] == "envoyee" and len(console.invitations) == 2
+    assert "@" not in json.dumps(r, ensure_ascii=False)
+    # compte qui n'est pas créé par Home Assistant, personne inconnue : rien
+    for p in ("richard", "inconnu"):
+        r = await cmd(p)
+        assert r["result"]["resultat"] == "impossible", p
+    assert len(console.invitations) == 2
+    # adresse vérifiée : rien à renvoyer
+    console.users[m.clavier.etat["val"]["uid"]]["email_status"] = "VERIFIED"
+    r = await cmd("val")
+    assert r["result"]["resultat"] == "verifiee" and len(console.invitations) == 2
+    # pas administrateur : refus
+    ws2 = await hass_ws_client(hass, hass_read_only_access_token)
+    await ws2.send_json({"id": 1, "type": "code_pin/renvoyer_invitation", "personne": "val"})
+    r2 = await ws2.receive_json()
+    assert not r2["success"] and r2["error"]["code"] == "unauthorized"
+    assert console.essais_invitation == 4

@@ -523,27 +523,31 @@ class Clavier:
         un compte sans fiche Personne, dont la clé n'est pas connue de l'administrateur)."""
         return email_pour(self.emails, cle, p.get("entity_id"), p.get("nom"))
 
-    async def _inviter(self, cle: str, p: dict[str, Any], uid: str) -> None:
+    async def _inviter(self, cle: str, p: dict[str, Any], uid: str, force: bool = False) -> str | None:
         """Compte créé par Home Assistant : invitation UniFi (compte complet) envoyée une fois par adresse. Un compte
         qui existait déjà dans UniFi n'est jamais touché. Sans adresse réglée : rien (compte d'avant la 1.4.2).
 
         1.5.2 : une invitation refusée par la console ne bloque plus le code. Le refus est noté (« invitation à
         renvoyer »), les administrateurs sont prévenus une fois avec le chemin dans la console, et un nouvel essai
-        a lieu au plus toutes les INVITE_RELANCE secondes. Seule une console injoignable interrompt la pose."""
+        a lieu au plus toutes les INVITE_RELANCE secondes. Seule une console injoignable interrompt la pose.
+
+        1.5.3 : aussi essayée à chaque tour tant qu'elle n'est pas partie (sans attendre le code), et renvoyée à la
+        demande d'un administrateur (force : ni l'envoi déjà fait ni le délai de 6 h ne l'arrêtent, pas d'alerte).
+        Renvoie "" (envoyée), le code du refus, "verifiee" (adresse déjà vérifiée) ou None (rien à envoyer)."""
         e = self.etat.get(cle) or {}
         email = self.email_de(cle, p)
         if not e.get("cree") or not email:
-            return
+            return None
         empreinte = hashlib.sha256(f"{uid}|{email.lower()}".encode()).hexdigest()[:16]
-        if e.get("invite") == empreinte:
-            return
+        if e.get("invite") == empreinte and not force:
+            return None
         vu = e.get("unifi")
         if isinstance(vu, dict) and str(vu.get("email_statut") or "").upper() == "VERIFIED":
-            return  # adresse déjà vérifiée dans UniFi (invitation renvoyée et acceptée à la main) : rien à envoyer
+            return "verifiee"  # adresse déjà vérifiée dans UniFi (invitation acceptée) : rien à envoyer
         ech = e.get("invite_echec")
-        if (isinstance(ech, dict) and ech.get("empreinte") == empreinte
+        if (not force and isinstance(ech, dict) and ech.get("empreinte") == empreinte
                 and time.time() - float(ech.get("t") or 0) < INVITE_RELANCE):
-            return  # refusée il y a peu : pas de nouvel essai à chaque code tapé
+            return None  # refusée il y a peu : pas de nouvel essai à chaque tour
         code = ""
         detail = ""
         try:
@@ -562,17 +566,54 @@ class Clavier:
             e.update({"invite": empreinte, "invite_t": round(time.time())})
             e.pop("invite_echec", None)
             _LOGGER.info("Invitation UniFi envoyée — clavier « %s », personne « %s »", self.lieu, cle)
-            return
+            return ""
         deja = isinstance(ech, dict) and ech.get("empreinte") == empreinte
         e["invite_echec"] = {"empreinte": empreinte, "code": code, "detail": detail, "t": round(time.time()),
                              "premier": (ech or {}).get("premier") if deja else round(time.time())}
         _LOGGER.warning("Invitation UniFi refusée (%s) — clavier « %s », personne « %s » : %s. Le code sera "
                         "quand même posé.", code, self.lieu, cle, detail or "(sans texte)")
-        if not deja:
+        if not deja and not force:
             self.hass.async_create_task(self.mgr._alert(  # noqa: SLF001
                 f"✉️ Clavier {self.lieu} : la console UniFi n'a pas envoyé l'invitation de {p['nom']} ({code}). "
-                f"Son code sera quand même posé. Pour la renvoyer : console UniFi › Paramètres › Personnes › "
-                f"filtre « Invitation en attente » › {p['nom']} › Renvoyer l'invitation."))
+                f"Nouvel essai automatique toutes les 6 h ; bouton « Renvoyer l'invitation » dans le tableau Admin "
+                f"(Santé › Comptes UniFi). Son code sera quand même posé."))
+        return code
+
+    async def renvoyer_invitation(self, cle: str) -> dict[str, Any]:
+        """Bouton « Renvoyer l'invitation » (administrateurs, 1.5.3) : compte créé par Home Assistant seulement.
+        Jamais l'adresse dans la réponse."""
+        p = self.mgr.person(cle)
+        nom = (p or {}).get("nom", cle)
+        async with self._lock:
+            e = self.etat.get(cle) or {}
+            if p is None:
+                return {"resultat": "impossible", "message": "Personne inconnue."}
+            if not e.get("uid") or not e.get("cree"):
+                return {"resultat": "impossible", "message": f"{nom} n'a pas de compte UniFi créé par Home Assistant : "
+                                                             "rien à renvoyer d'ici."}
+            if not self.email_de(cle, p):
+                return {"resultat": "impossible", "message": f"Aucune adresse e-mail réglée pour {nom} (Codes "
+                                                             "d'accès › Configurer › « Adresses e-mail pour UniFi »)."}
+            try:
+                await self._relever({cle})
+                r = await self._inviter(cle, p, str(e["uid"]), force=True)
+                await self._relever({cle})
+            except UnifiErreur as err:
+                if not err.joignable:
+                    return {"resultat": "impossible", "message": "Console UniFi Access injoignable : rien n'est parti, "
+                                                                 "réessayer dans un moment."}
+                raise
+            finally:
+                await self._sauver()
+        if r == "":
+            return {"resultat": "envoyee", "message": f"Invitation renvoyée à {nom} : qu'il regarde ses e-mails (et "
+                                                      "ses indésirables), message d'Ubiquiti / UI.com."}
+        if r == "verifiee":
+            return {"resultat": "verifiee", "message": f"L'adresse de {nom} est déjà vérifiée dans UniFi : "
+                                                       "l'invitation a été acceptée, rien à renvoyer."}
+        return {"resultat": "refusee", "code": r or "", "message": f"La console UniFi a encore refusé d'envoyer "
+                                                                   f"l'invitation de {nom} ({r}). Nouvel essai "
+                                                                   "automatique toutes les 6 h."}
 
     def alias_de(self, cle: str, p: dict[str, Any]) -> str | None:
         """Nom réglé dans UniFi : par la clé de la personne (« richard=… ») ou par sa fiche (« person.basilik=… »)."""
@@ -737,6 +778,11 @@ class Clavier:
                     if not await self._creer_si_demande(cle, p, d):
                         continue
                     e = self.etat.get(cle) or {}
+                    if e.get("cree") and e.get("uid") and not e.get("invite") and d.get("autorise"):
+                        # 1.5.3 : invitation pas encore partie (refusée par la console, ou compte d'avant) : nouvel
+                        # essai sans attendre que la personne tape son code (au plus toutes les 6 h)
+                        await self._inviter(cle, p, str(e["uid"]))
+                        e = self.etat.get(cle) or {}
                     if not has_code(rec):
                         msg = ((MSG_CREE_SANS_INVITATION_ATTENTE if isinstance(e.get("invite_echec"), dict)
                                 else MSG_CREE_ATTENTE)
@@ -842,10 +888,28 @@ class Clavier:
                 "vu_dans_unifi": ({**e["unifi"], "t": _iso(e["unifi"].get("t"))}
                                   if isinstance(e.get("unifi"), dict) else None),
                 "liaison": self.type_lien(cle),
+                "invitation_statut": self._statut_invitation(e),
+                "nom_dans_unifi": next((c["nom"] for c in self.comptes if c.get("id") == e.get("uid")), None)
+                if e.get("uid") else None,
             }
         return {"lieu": self.lieu, "console": self.erreur or "joignable", "dernier_tour": _iso(self.derniere),
                 "portes": len(self.portes), "objets_ha": sorted(self.objets), "personnes": personnes,
                 "comptes_lus": _iso(self.comptes_t), "a_relier": self.a_relier()}
+
+    @staticmethod
+    def _statut_invitation(e: dict[str, Any]) -> str | None:
+        """Compte créé par Home Assistant : « acceptee » (adresse vérifiée dans UniFi), « envoyee », « refusee »
+        (la console n'a pas envoyé le mail), « pas_envoyee ». None pour un compte qui existait déjà."""
+        if not e.get("cree") or not e.get("uid"):
+            return None
+        vu = e.get("unifi")
+        if isinstance(vu, dict) and str(vu.get("email_statut") or "").upper() == "VERIFIED":
+            return "acceptee"
+        if isinstance(e.get("invite_echec"), dict):
+            return "refusee"
+        if e.get("invite"):
+            return "envoyee"
+        return "pas_envoyee"
 
     # ───────── comptes à relier (1.5.0) ─────────
     def type_lien(self, cle: str) -> str:

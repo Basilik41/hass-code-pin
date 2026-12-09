@@ -702,6 +702,7 @@ class CodePinComptesCard extends HTMLElement {
       this._confirm = { personne: b.dataset.personne, compte: b.dataset.relier, nomP: b.dataset.nomp, nomC: b.dataset.nomc };
       this._msg = null; this._render();
     }));
+    R.querySelectorAll("[data-renvoyer]").forEach((b) => b.addEventListener("click", () => this._renvoyer(b.dataset.renvoyer, b.dataset.nomp)));
     R.querySelector('[data-k="non"]')?.addEventListener("click", () => { this._confirm = null; this._render(); });
     R.querySelector('[data-k="oui"]')?.addEventListener("click", () => this._relier());
     R.querySelectorAll("input[data-champ]").forEach((i) => {
@@ -753,14 +754,18 @@ class CodePinComptesCard extends HTMLElement {
     if (!a.comptes_lus) return `<p class="note">Comptes UniFi pas encore lus : revenir dans quelques minutes.</p>`;
     const liste = a.a_relier || [];
     const inv = invitationsARenvoyer(a);
-    const blocInv = inv.length ? `<div class="pers inv"><div class="nom">Invitations UniFi à renvoyer</div>
-      ${inv.map((x) => `<p class="note">✉️ <b>${esc(x.nom)}</b> : la console n'a pas envoyé son invitation${x.depuis ? ` (depuis le ${esc(dateCourte(x.depuis))})` : ""}. Son code marche quand même si la console l'accepte.</p>`).join("")}
-      <p class="note">À faire dans la console UniFi : <b>Paramètres › Personnes</b>, filtre <b>« Invitation en attente »</b>, choisir la personne, <b>Renvoyer l'invitation</b>. Elle l'accepte dans son e-mail : la ligne disparaît d'ici toute seule.</p></div>` : "";
+    const blocInv = inv.length ? `<div class="pers inv"><div class="nom">Invitations UniFi en attente</div>
+      ${inv.map((x) => `<div class="cand"><div>✉️ <b>${esc(x.nom)}</b> : ${esc(texteInvitation(x))}${x.nomUnifi ? `<br><small>Nom dans UniFi : « ${esc(x.nomUnifi)} »</small>` : ""}</div>
+        <button class="b p" data-renvoyer="${esc(x.cle)}" data-nomp="${esc(x.nom)}" ${this._enCours ? "disabled" : ""}>${this._enCours === x.cle ? "…" : "Renvoyer l'invitation"}</button></div>`).join("")}
+      <p class="note">La personne accepte l'invitation reçue par e-mail (expéditeur Ubiquiti / UI.com, regarder aussi les indésirables), puis tape son code une fois sur un écran d'ici : la ligne disparaît toute seule. Dans la console, un compte en attente se trouve dans <b>Personnes</b>, filtre <b>« Invitation en attente »</b> (il n'apparaît pas dans l'appli Access avant).</p></div>` : "";
     if (!liste.length) return `${blocInv}<p class="note ok">✓ Chaque personne qui a un code a un compte UniFi qui marche.</p>`;
     const c = this._confirm;
     return blocInv + liste.map((p) => {
       if (p.creation) {
-        const suite = p.compte_cree ? `Compte UniFi créé, invitation envoyée : ${p.nom} accepte l'invitation reçue par e-mail, puis tape son code une fois sur un écran d'ici.`
+        const xi = inv.find((x) => x.cle === p.cle);
+        const suite = p.compte_cree ? (xi && xi.statut !== "envoyee"
+          ? `Compte UniFi créé, mais aucun e-mail n'est parti : renvoyer l'invitation ci-dessus.`
+          : `Compte UniFi créé, invitation envoyée : ${p.nom} accepte l'invitation reçue par e-mail, puis tape son code une fois sur un écran d'ici.`)
           : !p.adresse_reglee ? `Indiquez l'adresse e-mail de ${p.nom} dans Paramètres › Codes d'accès › Configurer (« Adresses e-mail pour UniFi ») : sans adresse, aucun compte n'est créé.`
           : `Création du compte UniFi en cours.`;
         return `<div class="pers"><div class="nom">${esc(p.nom)} <small>${p.compte_cree ? "Compte UniFi créé par Home Assistant" : "Compte UniFi à créer"}</small></div>
@@ -799,6 +804,17 @@ class CodePinComptesCard extends HTMLElement {
     return `<div class="conf"><div>${esc(q)}</div><div class="btns">
       <button class="b p" data-k="oui" ${this._enCours ? "disabled" : ""}>${this._enCours ? "…" : ["__creer__", "__email__"].includes(c.compte) ? "Oui, créer" : "Oui, relier"}</button>
       <button class="b" data-k="non" ${this._enCours ? "disabled" : ""}>Annuler</button></div></div>`;
+  }
+
+  async _renvoyer(cle, nomP) {
+    if (this._enCours) return;
+    this._enCours = cle; this._msg = null; this._render();
+    let r;
+    try { r = await this._hass.callWS({ type: "code_pin/renvoyer_invitation", personne: cle }); }
+    catch (e) { r = { ok: false, message: (e && e.message) || "Échec de connexion : rien n'est parti." }; }
+    const ok = !!(r && r.ok && ["envoyee", "verifiee"].includes(r.resultat));
+    this._msg = { ok, texte: (r && r.message) || (ok ? `Invitation renvoyée à ${nomP}.` : "Échec : rien n'est parti.") };
+    this._enCours = false; this._render();
   }
 
   async _relier() {
@@ -861,9 +877,20 @@ ha-card { padding: 12px 16px; }
 `;
 
 // personnes dont l'invitation UniFi est à renvoyer (attribut « personnes » du capteur, 1.5.2) ; jamais d'adresse
+// 1.5.3 : aussi les invitations jamais parties ou pas encore acceptées (comptes créés par Home Assistant)
 const invitationsARenvoyer = (a) => Object.entries((a && a.personnes) || {})
-  .filter(([, p]) => p && p.invitation_a_renvoyer)
-  .map(([cle, p]) => ({ cle, nom: p.nom || cle, depuis: p.invitation_a_renvoyer.depuis || "" }));
+  .map(([cle, p]) => {
+    if (!p) return null;
+    const st = p.invitation_statut || (p.invitation_a_renvoyer ? "refusee" : null);
+    if (!["refusee", "pas_envoyee", "envoyee"].includes(st)) return null;
+    return { cle, nom: p.nom || cle, statut: st, nomUnifi: p.nom_dans_unifi || "",
+      depuis: (p.invitation_a_renvoyer && p.invitation_a_renvoyer.depuis) || "", envoi: p.invitation || "" };
+  }).filter(Boolean);
+
+const texteInvitation = (x) => x.statut === "refusee"
+  ? `la console UniFi n'a pas envoyé son invitation${x.depuis ? ` (refus depuis le ${dateCourte(x.depuis)})` : ""} : aucun e-mail n'est parti.`
+  : x.statut === "pas_envoyee" ? "son invitation n'est pas encore partie."
+  : `invitation envoyée${x.envoi ? ` le ${dateCourte(x.envoi)}` : ""}, pas encore acceptée.`;
 
 const dateCourte = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" }); };
 

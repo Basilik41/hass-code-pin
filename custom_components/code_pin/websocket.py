@@ -49,7 +49,7 @@ def _handler(admin: bool = False) -> Callable:
 @callback
 def async_register(hass: HomeAssistant) -> None:
     for cmd in (ws_info, ws_executer, ws_definir, ws_effacer, ws_debloquer, ws_journal, ws_synchroniser,
-                ws_clavier_activer, ws_clavier_etats, ws_creer_compte):
+                ws_clavier_activer, ws_clavier_etats, ws_creer_compte, ws_renvoyer_invitation):
         websocket_api.async_register_command(hass, cmd)
 
 
@@ -220,3 +220,17 @@ async def ws_clavier_etats(hass: HomeAssistant, conn: websocket_api.ActiveConnec
 async def ws_creer_compte(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict, m: CodePin) -> dict:
     """Commande et non action : l'adresse ne passe pas dans un événement « call_service » (enregistré)."""
     return await m.creer_compte(conn.user, msg["personne"], msg["email"], msg.get("nom") or "")
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/renvoyer_invitation",
+    vol.Required("personne"): vol.All(cv.string, vol.Length(min=1, max=64)),
+})
+@websocket_api.async_response
+@_handler(admin=True)
+async def ws_renvoyer_invitation(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict,
+                                 m: CodePin) -> dict:
+    """1.5.3 : renvoie l'invitation UniFi d'un compte créé par Home Assistant. Résultat sans adresse."""
+    if m.clavier is None:
+        raise CodeError("clavier", "Clavier UniFi Access non réglé.")
+    return await m.clavier.renvoyer_invitation(msg["personne"])

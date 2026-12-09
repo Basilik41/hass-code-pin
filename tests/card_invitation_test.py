@@ -1,6 +1,6 @@
 """Carte « custom:code-pin-comptes-card » 1.5.2 : invitations UniFi à renvoyer et détail du refus (Chromium, hass simulé).
 
-Vérifie à 390, 800 et 1300 px : bloc « Invitations UniFi à renvoyer » avec le chemin dans la console, affiché même
+Vérifie à 390, 800 et 1300 px : bloc « Invitations UniFi en attente » avec le chemin dans la console, affiché même
 quand plus personne n'est « à relier » ; aucune adresse ; détail technique (code et étape) sous la personne refusée,
 sans le texte anglais de la console ; bloc retiré quand l'invitation est acceptée ; aucune action à l'affichage ;
 pas de débordement.
@@ -64,11 +64,11 @@ async def main():
             await page.wait_for_function("() => window.card && window.card.shadowRoot && window.card.shadowRoot.querySelector('.corps')")
             card = page.locator("code-pin-comptes-card")
             txt = await card.locator(".corps").inner_text()
-            check(f"{tag} bloc « Invitations UniFi à renvoyer » avec Val", "Invitations UniFi à renvoyer" in txt
+            check(f"{tag} bloc « Invitations UniFi en attente » avec Val", "Invitations UniFi en attente" in txt
                   and "Val" in txt, txt)
             check(f"{tag} chemin exact dans la console",
-                  "Paramètres › Personnes" in txt and "Invitation en attente" in txt and "Renvoyer l'invitation" in txt, txt)
-            check(f"{tag} date « depuis le 07/12 »", "depuis le 07/12" in txt, txt)
+                  "Personnes" in txt and "Invitation en attente" in txt and "Renvoyer l'invitation" in txt, txt)
+            check(f"{tag} date « refus depuis le 07/12 »", "refus depuis le 07/12" in txt, txt)
             check(f"{tag} message clair pour Val, sans l'anglais de la console",
                   "invitation UniFi est à renvoyer" in txt and "Server system error" not in txt, txt)
             check(f"{tag} détail technique pour l'administrateur (code et étape)",
@@ -78,7 +78,7 @@ async def main():
             await page.evaluate("() => { window.card.hass = window.mk(window.etat(0)); }")
             txt = await card.locator(".corps").inner_text()
             check(f"{tag} invitation toujours signalée quand plus personne n'est à relier",
-                  "Invitations UniFi à renvoyer" in txt and "✓ Chaque personne" in txt, txt)
+                  "Invitations UniFi en attente" in txt and "✓ Chaque personne" in txt, txt)
             # invitation acceptée : bloc retiré
             await page.evaluate("() => { window.card.hass = window.mk(window.etat(2)); }")
             txt = await card.locator(".corps").inner_text()
