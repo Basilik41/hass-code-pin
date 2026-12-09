@@ -33,6 +33,8 @@ class Console:
         self.ecrits: list[tuple[str, str]] = []
         self.journal_ok, self.suppression_ok = journal_ok, suppression_ok
         self.n = 0
+        self.visiteurs: dict[str, dict] = {}
+        self.visiteur_pin_ok = True
 
     async def req(self, methode, chemin, json=None, params=None):  # noqa: A002
         if methode != "GET":
@@ -50,6 +52,27 @@ class Console:
             return {"hits": [{"@timestamp": "2026-12-09T10:00:00Z", "_source": {
                 "actor": {"display_name": "Melledegestjulie", "id": REF}, "event": {"result": "ACCESS"}}}]}
         parts = chemin.strip("/").split("/")
+        if parts[0] == "visitors":
+            if methode == "GET" and len(parts) == 1:
+                return [dict(v) for v in self.visiteurs.values()]
+            if methode == "POST":
+                assert json["resources"] == [] and json["end_time"] - json["start_time"] == 600
+                vid = f"eeeeeeee-0000-4000-8000-00000000000{len(self.visiteurs) + 1}"
+                self.visiteurs[vid] = {"id": vid, **json, "pin_code": None}
+                return {"id": vid}
+            vid = parts[1]
+            if vid not in self.visiteurs:
+                raise UnifiErreur("CODE_RESOURCE_NOT_FOUND", "not found", 404)
+            if methode == "GET":
+                return dict(self.visiteurs[vid])
+            if methode == "DELETE":
+                assert params == {"is_force": "true"}
+                del self.visiteurs[vid]
+                return None
+            if not self.visiteur_pin_ok:
+                raise UnifiErreur("CODE_SYSTEM_ERROR", "Server system error.", 200)
+            self.visiteurs[vid]["pin_code"] = {"token": "t" * 64}
+            return None
         uid = parts[1] if len(parts) > 1 else ""
         if uid not in self.users:
             raise UnifiErreur("CODE_RESOURCE_NOT_FOUND", "not found", 404)
@@ -195,7 +218,7 @@ async def test_injoignable_et_sans_compte():
     assert (await lancer(c, "nettoyer"))["comptes"] == {}
 
 
-@pytest.mark.parametrize("etape", ["comparer", "code_genere", "variantes", "journal", "nettoyer"])
+@pytest.mark.parametrize("etape", ["comparer", "code_genere", "variantes", "journal", "visiteur", "nettoyer"])
 async def test_aucun_secret_nulle_part(etape, caplog):
     con = Console(suppression_ok=True)
     c = FauxClavier(con)
@@ -204,3 +227,24 @@ async def test_aucun_secret_nulle_part(etape, caplog):
     sans_secret(res)
     for s in SECRETS:
         assert s not in caplog.text
+
+
+async def test_visiteur_accepte_puis_supprime():
+    con = Console()
+    res = await lancer(FauxClavier(con), "visiteur")
+    sans_secret(res)
+    assert res["creation"] == {"ok": True} and res["pose"] == {"ok": True} and res["code_relu"] is True
+    assert res["suppression"] == {"ok": True} and con.visiteurs == {}
+
+
+async def test_visiteur_refuse_puis_supprime_et_reste_nettoye():
+    con = Console()
+    con.visiteur_pin_ok = False
+    con.visiteurs["vieux"] = {"id": "vieux", "first_name": "Essai", "last_name": "Diagnostic HA V"}
+    con.visiteurs["autre"] = {"id": "autre", "first_name": "Essai", "last_name": "Martin"}
+    res = await lancer(FauxClavier(con), "visiteur")
+    assert res["anciens_supprimes"] == [{"ok": True}] and res["pose"]["code"] == "CODE_SYSTEM_ERROR"
+    assert set(con.visiteurs) == {"autre"}  # jamais un autre visiteur
+    con.visiteurs["reste"] = {"id": "reste", "first_name": "Essai", "last_name": "Diagnostic HA V"}
+    res = await lancer(FauxClavier(con), "nettoyer")
+    assert set(con.visiteurs) == {"autre"}

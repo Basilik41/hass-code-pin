@@ -8,6 +8,7 @@ pose du code, alors qu'un compte créé dans l'interface UniFi accepte le même 
 - code_genere : code tiré par la console posé sur le compte d'essai, retiré aussitôt s'il est accepté ;
 - variantes : trois comptes d'essai sans droit, créés avec plus ou moins de champs, chacun essayé avec un code ;
 - journal : le journal des passages est-il lisible avec la clé (dernier passage d'une personne) ;
+- visiteur : un visiteur d'essai (10 min, aucune porte) accepte-t-il un code ? Supprimé dans la même étape ;
 - nettoyer : code retiré, compte désactivé puis suppression tentée, pour les seuls comptes d'essai.
 
 Règles : jamais de code, d'adresse, de nom ni de clé dans une réponse ou au journal ; un compte d'essai n'a aucun
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-ETAPES = ("comparer", "code_genere", "variantes", "journal", "nettoyer")
+ETAPES = ("comparer", "code_genere", "variantes", "journal", "visiteur", "nettoyer")
 PRENOM_ESSAI = "Essai"
 NOM_ESSAI = "Diagnostic HA"
 # valeurs montrées telles quelles (états, types) ; tout autre texte est réduit à « texte (n) »
@@ -211,6 +212,68 @@ class Diagnostic:
             out[nom] = r
         return {"variantes": out}
 
+    async def _visiteurs_essai(self) -> list[dict[str, Any]]:
+        vis = await self.c.client.req("GET", "/visitors")
+        vis = vis if isinstance(vis, list) else []
+        return [v for v in vis if isinstance(v, dict) and str(v.get("first_name") or "") == PRENOM_ESSAI
+                and str(v.get("last_name") or "").startswith(NOM_ESSAI) and v.get("id")]
+
+    async def _supprimer_visiteur(self, vid: str) -> dict[str, Any]:
+        from .unifi_access import UnifiErreur
+        try:
+            await self.c.client.req("DELETE", f"/visitors/{vid}", params={"is_force": "true"})
+            return {"ok": True}
+        except UnifiErreur as err:
+            if not err.joignable:
+                raise
+            return _refus(err)
+
+    async def _visiteur(self, personne: str) -> dict[str, Any]:
+        """Visiteur d'essai : 10 minutes, aucune porte ; code tiré par la console ; supprimé dans la même étape."""
+        from .unifi_access import UnifiErreur
+        out: dict[str, Any] = {}
+        for v in await self._visiteurs_essai():  # reste d'un essai interrompu
+            out.setdefault("anciens_supprimes", []).append(await self._supprimer_visiteur(str(v["id"])))
+        maint = int(time.time())
+        try:
+            v = await self.c.client.req("POST", "/visitors", json={
+                "first_name": PRENOM_ESSAI, "last_name": f"{NOM_ESSAI} V", "remarks": "Essai Home Assistant",
+                "visit_reason": "Others", "start_time": maint, "end_time": maint + 600, "resources": []})
+        except UnifiErreur as err:
+            if not err.joignable:
+                raise
+            return {**out, "creation": _refus(err)}
+        vid = str(v["id"]) if isinstance(v, dict) and v.get("id") else None
+        out["creation"] = {"ok": bool(vid)}
+        if not vid:
+            return out
+        try:
+            out["fiche"] = _resume("", await self.c.client.req("GET", f"/visitors/{vid}"))
+            try:
+                pin = await self.c.client.req("POST", "/credentials/pin_codes")
+            except UnifiErreur as err:
+                if not err.joignable:
+                    raise
+                out["tirage"] = _refus(err)
+                pin = None
+            if isinstance(pin, str) and pin.isdigit():
+                out["tirage"] = {"ok": True, "chiffres": len(pin)}
+                try:
+                    await self.c.client.req("PUT", f"/visitors/{vid}/pin_codes", json={"pin_code": pin})
+                    out["pose"] = {"ok": True}
+                    relu = await self.c.client.req("GET", f"/visitors/{vid}")
+                    out["code_relu"] = bool(isinstance(relu, dict) and relu.get("pin_code"))
+                except UnifiErreur as err:
+                    if not err.joignable:
+                        raise
+                    out["pose"] = _refus(err)
+                del pin
+            elif "tirage" not in out:
+                out["tirage"] = {"ok": False, "code": "FORME", "detail": "La console n'a pas renvoyé de code."}
+        finally:
+            out["suppression"] = await self._supprimer_visiteur(vid)
+        return out
+
     async def _journal(self, personne: str) -> dict[str, Any]:
         from .unifi_access import UnifiErreur
         maint = int(time.time())
@@ -234,6 +297,13 @@ class Diagnostic:
         if uid:
             cibles.append((f"compte d'essai de « {personne} »", uid))
         out: dict[str, Any] = {}
+        try:
+            for v in await self._visiteurs_essai():
+                out[f"visiteur {str(v['id'])[:8]}"] = {"suppression": await self._supprimer_visiteur(str(v["id"]))}
+        except UnifiErreur as err:
+            if not err.joignable:
+                raise
+            out["visiteurs"] = _refus(err)
         for nom, u in cibles:
             r: dict[str, Any] = {}
             for etape, methode, chemin, corps in (
