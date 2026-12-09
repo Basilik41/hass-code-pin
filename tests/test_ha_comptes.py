@@ -737,3 +737,23 @@ async def test_bouton_renvoyer_l_invitation(hass, hass_admin_user, hass_read_onl
     r2 = await ws2.receive_json()
     assert not r2["success"] and r2["error"]["code"] == "unauthorized"
     assert console.essais_invitation == 4
+
+
+async def test_diagnostic_unifi(hass, hass_admin_user, hass_read_only_access_token, hass_ws_client, console):
+    """1.5.4 : commande de diagnostic réservée aux administrateurs, lecture seule pour « comparer »."""
+    entry, _ = await _setup(hass, hass_admin_user, {"unifi_emails": "val=val@exemple.invalid",
+                                                    "unifi_comptes": {"val": LIEN_CREER}})
+    m = await _val(hass, entry)
+    await m.clavier.reconcilier()
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "code_pin/diagnostic_unifi", "etape": "comparer", "personne": "val"})
+    r = await ws.receive_json()
+    assert r["success"] and r["result"]["ok"] and r["result"]["etape"] == "comparer"
+    texte = json.dumps(r, ensure_ascii=False)
+    assert "@" not in texte and CODE not in texte
+    await ws.send_json({"id": 2, "type": "code_pin/diagnostic_unifi", "etape": "autre"})
+    assert not (await ws.receive_json())["success"]
+    ws2 = await hass_ws_client(hass, hass_read_only_access_token)
+    await ws2.send_json({"id": 1, "type": "code_pin/diagnostic_unifi", "etape": "comparer"})
+    r2 = await ws2.receive_json()
+    assert not r2["success"] and r2["error"]["code"] == "unauthorized"

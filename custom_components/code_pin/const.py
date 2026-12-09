@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "code_pin"
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 
 CARD_URL = f"/{DOMAIN}/code-pin-card.js"
 STORE_CODES = f"{DOMAIN}.codes"

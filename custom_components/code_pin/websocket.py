@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN, PIN_MAX, PIN_MIN, VERSION, VISITOR_KEY
+from .diagnostic import ETAPES, Diagnostic
 from .manager import CodeError, CodePin
 from .pin import has_code
 
@@ -49,7 +50,8 @@ def _handler(admin: bool = False) -> Callable:
 @callback
 def async_register(hass: HomeAssistant) -> None:
     for cmd in (ws_info, ws_executer, ws_definir, ws_effacer, ws_debloquer, ws_journal, ws_synchroniser,
-                ws_clavier_activer, ws_clavier_etats, ws_creer_compte, ws_renvoyer_invitation):
+                ws_clavier_activer, ws_clavier_etats, ws_creer_compte, ws_renvoyer_invitation,
+                ws_diagnostic_unifi):
         websocket_api.async_register_command(hass, cmd)
 
 
@@ -234,3 +236,19 @@ async def ws_renvoyer_invitation(hass: HomeAssistant, conn: websocket_api.Active
     if m.clavier is None:
         raise CodeError("clavier", "Clavier UniFi Access non réglé.")
     return await m.clavier.renvoyer_invitation(msg["personne"])
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/diagnostic_unifi",
+    vol.Required("etape"): vol.In(ETAPES),
+    vol.Optional("personne", default="claude"): vol.All(cv.string, vol.Length(min=1, max=64)),
+})
+@websocket_api.async_response
+@_handler(admin=True)
+async def ws_diagnostic_unifi(hass: HomeAssistant, conn: websocket_api.ActiveConnection, msg: dict,
+                              m: CodePin) -> dict:
+    """1.5.4 : diagnostic des refus de la console sur les comptes créés par l'API. Jamais de code, d'adresse ni de
+    nom dans la réponse ; seuls les comptes d'essai sont modifiés."""
+    if m.clavier is None:
+        raise CodeError("clavier_absent", "Aucun clavier UniFi Access réglé sur ce Home Assistant.")
+    return await Diagnostic(m.clavier).lancer(msg["etape"], msg["personne"])
