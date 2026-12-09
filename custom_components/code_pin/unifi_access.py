@@ -200,6 +200,8 @@ class Clavier:
         self._encore = False
         self._tour_en_cours = False
         self._disparus: set[str] = set()   # objets « HA · » recréés : comptes à réassigner au prochain tour
+        self.longueur_pin: int | None = None  # 1.5.5 : longueur des codes acceptée par la console (tirage d'essai)
+        self._longueur_t = 0.0
 
     # ───────── stockage ─────────
     async def charger(self) -> None:
@@ -303,6 +305,7 @@ class Clavier:
                     return self.info(cle)  # ancien compte pas encore nettoyé : rien posé sur le nouveau
                 if await self._verifier_objets():
                     self.hass.async_create_task(self.reconcilier())  # les autres comptes aussi, juste après
+                await self._verifier_longueur(pin)
                 uid = await self._compte(cle, p)
                 await self._inviter(cle, p, uid)
                 pol = await self._politique(cle, d)
@@ -427,6 +430,7 @@ class Clavier:
     async def _poser_visiteur(self, cle: str, p: dict[str, Any], d: dict[str, Any], pin: str,
                               rec: dict[str, Any] | None) -> dict[str, Any]:
         try:
+            await self._verifier_longueur(pin)
             await self._quitter_compte(cle)
             vid = await self._fiche_visiteur(cle, p, d)
             assert vid is not None
@@ -442,6 +446,31 @@ class Clavier:
         self._noter(cle, ACTIF, "", pol=None, autres=False, user_id=p.get("user_id"))
         await self._sauver()
         return self.info(cle)
+
+    async def _longueur_pin(self) -> int | None:
+        """1.5.5 : la console n'accepte que les codes de la longueur réglée chez elle (4 chiffres à Les Roches) et
+        répond « erreur système » aux autres. Cette longueur est lue en lui faisant tirer un code (rien n'est posé ni
+        gardé, le code tiré est oublié aussitôt), au plus une fois par jour. None : inconnue, on ne décide rien."""
+        if self._longueur_t and time.time() - self._longueur_t < 86400:
+            return self.longueur_pin
+        try:
+            tire = await self.client.req("POST", "/credentials/pin_codes")
+        except UnifiErreur as err:
+            if not err.joignable:
+                raise
+            self._longueur_t = time.time()  # pas le droit de tirer un code : on ne décide rien
+            return self.longueur_pin
+        if isinstance(tire, str) and tire.isdigit() and 4 <= len(tire) <= 8:
+            self.longueur_pin = len(tire)
+        del tire
+        self._longueur_t = time.time()
+        return self.longueur_pin
+
+    async def _verifier_longueur(self, pin: str) -> None:
+        n = await self._longueur_pin()
+        if n and len(pin) != n:
+            raise UnifiErreur("PIN_LONGUEUR", f"Le clavier {self.lieu} n'accepte que des codes de {n} chiffres : "
+                                              f"choisissez un code de {n} chiffres.", etape="longueur du code")
 
     def a_poser(self, cle: str) -> bool:
         """Le code connu ici n'est pas (encore) celui du clavier : à poser au prochain usage du code."""

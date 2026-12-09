@@ -52,6 +52,7 @@ class Console:
         self.invitation_erreur = False            # 1.5.2 : la console refuse d'envoyer l'invitation
         self.essais_invitation = 0
         self.n = 0
+        self.longueur = 4                         # 1.5.5 : longueur des codes réglée sur la console
 
     def __call__(self, *_a, **_k):
         return self
@@ -68,6 +69,8 @@ class Console:
         if methode != "GET":
             self.ecritures.append((methode, chemin))
         parts = chemin.strip("/").split("/")
+        if methode == "POST" and chemin == "/credentials/pin_codes":
+            return self.longueur * "7"
         if methode == "GET" and chemin == "/access_policies":
             return [{"id": k, **v} for k, v in self.pols.items()]
         if methode == "GET" and chemin == "/access_policies/schedules":

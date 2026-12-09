@@ -226,6 +226,8 @@ def message_refus(code: str | None, msg: str | None) -> str:
     c = str(code or "").upper()
     m = str(msg or "")
     pin = "PIN" in c or re.search(r"\bpin\b", m, re.I)
+    if c == "PIN_LONGUEUR" and m:
+        return re.sub(r"\d{4,}", "…", m)[:200]  # longueur attendue par la console (1.5.5)
     if pin and (re.search(r"EXIST|DUPLIC|USED", c) or re.search(r"exist|duplicate|already|in use", m, re.I)):
         return "Ce code ne peut pas servir au clavier : choisissez-en un autre."
     if pin:

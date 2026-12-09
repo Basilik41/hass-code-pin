@@ -303,3 +303,37 @@ async def test_service_accepte_le_code_seul_sans_adresse(hass, hass_admin_user, 
     assert "code au clavier seulement" in r["compte"]
     await hass.async_block_till_done()
     assert entry.options["unifi_comptes"] == {"val": LIEN_VISITEUR}
+
+
+async def test_longueur_du_code_imposee_par_la_console(hass, hass_admin_user, console):
+    """Les Roches : la console n'accepte que 4 chiffres et répond « erreur système » aux autres (09/12/2026)."""
+    entry, m = await _val_visiteur(hass, hass_admin_user)
+    alertes = _alertes(m)
+    await m.clavier.reconcilier()
+    m.codes["val"] = hash_pin("594173")
+    r = await m.clavier.poser("val", "594173")
+    assert r["etat"] == "refuse" and "4 chiffres" in r["message"] and "594173" not in r["message"]
+    assert not console.visiteurs and not console.vpins            # rien créé ni posé sur la console
+    assert m.clavier.rappel("val") == "changer"                    # Val est invité à choisir un autre code
+    assert not [x for x in alertes if "Val" in x]                  # pas une panne : pas d'alerte aux admins
+    m.codes["val"] = hash_pin(VCODE)
+    await m.clavier.reconcilier()
+    assert (await m.clavier.poser("val", VCODE))["etat"] == "actif"
+    # même règle pour un compte UniFi classique
+    m.codes["richard"] = hash_pin("61530")
+    r = await m.clavier.poser("richard", "61530")
+    assert r["etat"] == "refuse" and "4 chiffres" in r["message"]
+
+
+async def test_longueur_inconnue_on_ne_decide_rien(hass, hass_admin_user, console):
+    entry, m = await _val_visiteur(hass, hass_admin_user)
+    _alertes(m)
+    avant = console.req
+
+    async def sans_tirage(methode, chemin, json=None, params=None):  # noqa: A002
+        if chemin == "/credentials/pin_codes":
+            raise U("CODE_AUTH_FAILED", "no permission", 403)
+        return await avant(methode, chemin, json, params)
+    console.req = sans_tirage
+    m.codes["val"] = hash_pin("594173")
+    assert (await m.clavier.poser("val", "594173"))["etat"] == "actif"   # la console décide seule
